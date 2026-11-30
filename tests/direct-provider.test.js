@@ -282,7 +282,7 @@ test('direct provider parses non-stream text and usage', async () => {
   assert.equal(calls[0].options.headers.authorization, 'Bearer token');
 });
 
-test('direct provider falls back from a daily Cloud Code 429 to the normal endpoint', async () => {
+test('direct provider falls back from a daily Cloud Code 429 with explicit throttling evidence to the normal endpoint', async () => {
   const calls = [];
   const provider = new DirectAntigravityProvider({
     localAuth: null,
@@ -290,7 +290,9 @@ test('direct provider falls back from a daily Cloud Code 429 to the normal endpo
     fetchImpl: async (url) => {
       calls.push(url);
       if (url.startsWith('https://daily-cloudcode-pa.googleapis.com')) {
-        return new Response(JSON.stringify({ error: { message: 'Resource has been exhausted' } }), { status: 429 });
+        return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', details: [
+          { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'RATE_LIMIT_EXCEEDED' }
+        ] } }), { status: 429 });
       }
       return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'fallback-ok' }] } }] }), { status: 200 });
     }
@@ -302,14 +304,16 @@ test('direct provider falls back from a daily Cloud Code 429 to the normal endpo
   assert.match(calls[1], /^https:\/\/cloudcode-pa\.googleapis\.com/);
 });
 
-test('direct provider retries transient 429 responses with a bounded backoff', async () => {
+test('direct provider retries structured rate-limit responses with a bounded backoff', async () => {
   let calls = 0;
   const provider = new DirectAntigravityProvider({
     localAuth: null,
     accessToken: 'token', projectId: 'project-1', maxRetries: 1, retryBaseMs: 1,
     fetchImpl: async () => {
       calls += 1;
-      if (calls <= 2) return new Response(JSON.stringify({ error: { message: 'Resource has been exhausted' } }), { status: 429 });
+      if (calls <= 2) return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', details: [
+          { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'RATE_LIMIT_EXCEEDED' }
+        ] } }), { status: 429 });
       return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'retry-ok' }] } }] }), { status: 200 });
     }
   });

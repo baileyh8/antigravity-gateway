@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { isConversionError } = require('./conversion-errors');
-const { isUnspecifiedResourceExhaustion, isModelCapacityFailure } = require('./agy-upstream-error');
+const { isUnspecifiedResourceExhaustion, isModelCapacityFailure, hasAccountRateLimitEvidence, upstreamError, publicUpstreamMessage } = require('./agy-upstream-error');
 const { executionSlots, waitBudget } = require('./admission-control');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -277,7 +277,7 @@ class AccountPool {
 
   canUseFallback() { return this.removedIdentities.size === 0; }
 
-  noAccountError(model = '') {
+  noAccountError(model = '', retry) {
     if (model && [...this.entries.values()].some(entry => entry.account.enabled !== false
       && this.isAccountHealthy(entry) && this.quotaProtected(entry, model))) return quotaReserveError();
     const now = this.now();
@@ -292,23 +292,51 @@ class AccountPool {
       }
       this.reportDiagnostic('account_pool_unavailable', null, { model, states });
     }
-    return new DirectProviderError(model
+    const { remainingMs, modelCooldown } = this.cooldownState(model, now);
+    const error = new DirectProviderError(model
       ? `当前没有可用于模型 ${model} 的 Antigravity 账号。`
       : '当前账号池没有可用的 Antigravity 账号。', {
-      code: 'account_pool_unavailable', status: 429, retryAfterMs: this.cooldownRemaining(model, now)
+      code: 'account_pool_unavailable', status: 429, retryAfterMs: remainingMs
     });
+    error.localCooldownMs = remainingMs;
+    const original = modelCooldown?.retry;
+    if (retry?.id && original?.id === retry.id && original.scope === retry.scope()) {
+      error.firstUpstream429 = original.firstUpstream429;
+      error.rateLimitRetryId = original.id;
+    }
+    return error;
   }
 
-  cooldownRemaining(model, now = this.now()) {
-    if (!model) return 0;
+  cooldownState(model, now = this.now()) {
+    if (!model) return { remainingMs: 0 };
     let first = Infinity;
+    let modelCooldown;
     for (const entry of this.entries.values()) {
       if (!this.isModelCandidate(entry, model, now)) continue;
-      const until = Math.max(entry.cooldownUntil, entry.modelCooldowns.get(model) || 0);
-      if (until <= now) return 0;
-      first = Math.min(first, until);
+      const cooldown = entry.modelCooldowns.get(model);
+      const until = Math.max(entry.cooldownUntil, cooldown?.until || 0);
+      if (until <= now) return { remainingMs: 0 };
+      if (until < first) {
+        first = until;
+        modelCooldown = entry.cooldownUntil <= now ? cooldown : undefined;
+      } else if (until === first) {
+        // Two accounts can make the same wait applicable. Neither alone owns it.
+        modelCooldown = undefined;
+      }
     }
-    return Number.isFinite(first) ? first - now : 0;
+    return { remainingMs: Number.isFinite(first) ? first - now : 0, modelCooldown };
+  }
+
+  describeRateLimit(error, remainingMs, cooldown, retry) {
+    error.localCooldownMs = remainingMs;
+    error.retryAfterMs = Math.max(Number(error.retryAfterMs) || 0, remainingMs);
+    if (retry && cooldown?.until > this.now() && error.firstUpstream429) {
+      cooldown.retry = {
+        id: crypto.randomUUID(), scope: retry.scope(), firstUpstream429: error.firstUpstream429
+      };
+      error.rateLimitRetryId = cooldown.retry.id;
+    }
+    return error;
   }
 
   cleanupSessions({ persist = true } = {}) {
@@ -365,7 +393,7 @@ class AccountPool {
       since: new Date(this.now()).toISOString(),
       accountFingerprint: accountFingerprint(entry.account),
       grantGeneration: entry.grantGeneration,
-      lastError: String(error?.message || error || '').slice(0, 1000)
+      lastError: String(publicUpstreamMessage(error) || error || '').slice(0, 1000)
     };
     entry.healthState = record.state;
     entry.healthReason = record.reason;
@@ -387,7 +415,7 @@ class AccountPool {
   observeAccountFailure(entry, error, context = {}) {
     if (!this.isCurrentEntry(entry) || errorCategory(error) !== 'account') return false;
     entry.lastFailureAt = new Date(this.now()).toISOString();
-    entry.lastError = String(error?.message || error || '');
+    entry.lastError = String(publicUpstreamMessage(error) || error || '');
     this.markAccountIssue(entry, error, context);
     return true;
   }
@@ -545,7 +573,7 @@ class AccountPool {
     return this.isModelCandidate(entry, model, now)
       && !excluded.has(entry.account.id)
       && entry.cooldownUntil <= now
-      && (entry.modelCooldowns.get(model) || 0) <= now;
+      && (entry.modelCooldowns.get(model)?.until || 0) <= now;
   }
 
   isModelCandidate(entry, model, now) {
@@ -763,7 +791,7 @@ class AccountPool {
   async executeWithPool(model, options, { invoke, fallbackInvoke, allowPreferred = false, includeFallbackAccountId = false, failureSource = 'model_request' }) {
     await this.waitForModelCapacity(model, options.signal);
     if (!this.hasManagedAccounts()) {
-      if (!this.canUseFallback()) throw this.noAccountError(model);
+      if (!this.canUseFallback()) throw this.noAccountError(model, options.rateLimitRetry);
       const localEntry = { account: { id: 'local-agy-session' }, healthState: 'available' };
       if (this.quotaProtected(localEntry, model)) throw quotaReserveError();
       this.refreshSelectedAccount(localEntry, model);
@@ -800,7 +828,7 @@ class AccountPool {
 
     const routingKey = options.routingKey || options.sessionId;
     const attempted = new Set();
-    let lastError;
+    let lastError, lastCooldown;
     while (true) {
       if (options.signal?.aborted) throw lastError || options.signal.reason || new Error('请求已取消');
       let finishAffinity = () => {};
@@ -848,30 +876,39 @@ class AccountPool {
         }
         if (!this.isCurrentEntry(entry)) throw error;
         lastError = error;
+        lastCooldown = undefined;
         if (!responseSeen) this.usageStore?.recordUpstream({ accountId: entry.account.id, model, success: false, count: true });
+        if (failureSource === 'model_request' && error.status === 429 && error.code === 'direct_upstream_error'
+          && !(error.accountRateLimit ?? hasAccountRateLimitEvidence(upstreamError(error.details)))) {
+          throw error;
+        }
         const category = errorCategory(error);
         if (category === 'capacity') {
           this.rememberCapacity(model, error);
           throw error;
         }
         entry.lastFailureAt = new Date(this.now()).toISOString();
-        entry.lastError = String(error.message || error);
+        entry.lastError = String(publicUpstreamMessage(error) || error);
         if (category === 'request') throw error;
         if (category === 'quota') {
-          entry.modelCooldowns.set(model, this.now() + Math.max(retryDelay(error.details || error.message), Number(error.retryAfterMs) || 0));
+          lastCooldown = { until: this.now() + Math.max(retryDelay(error.details || error.message), Number(error.retryAfterMs) || 0) };
+          entry.modelCooldowns.set(model, lastCooldown);
           this.refreshAccountQuota(entry);
         }
         else if (category === 'account') this.observeAccountFailure(entry, error, { source: failureSource });
         else entry.cooldownUntil = this.now() + TRANSIENT_COOLDOWN_MS;
         if (routingKey && options.bindRouting !== false) this.deleteSession(routingKey, model, entry.account.id);
         if (isUnspecifiedResourceExhaustion(error.status, error.details)) {
-          error.retryAfterMs = Math.max(Number(error.retryAfterMs) || 0,
-            (entry.modelCooldowns.get(model) || this.now()) - this.now());
-          throw error;
+          const now = this.now();
+          throw this.describeRateLimit(error, (lastCooldown?.until || now) - now, lastCooldown, options.rateLimitRetry);
         }
       } finally { finishAffinity(false); lease.release(); }
     }
-    throw this.requestPoolError(model, lastError);
+    if (!lastError) throw this.noAccountError(model, options.rateLimitRetry);
+    if (lastError.status === 429) {
+      throw this.describeRateLimit(lastError, this.cooldownState(model).remainingMs, lastCooldown, options.rateLimitRetry);
+    }
+    throw lastError;
   }
 
   async send(normalized, model, options = {}) {
@@ -892,12 +929,6 @@ class AccountPool {
       includeFallbackAccountId: true,
       failureSource: 'image_request'
     });
-  }
-
-  requestPoolError(model, error) {
-    if (!error) return this.noAccountError(model);
-    if (error.status === 429) error.retryAfterMs = Math.max(Number(error.retryAfterMs) || 0, this.cooldownRemaining(model));
-    return error;
   }
 
   async listModels(signal, options = {}) {
@@ -953,8 +984,8 @@ class AccountPool {
       lastSuccessAt: entry.lastSuccessAt,
       lastFailureAt: entry.lastFailureAt,
       lastError: entry.lastError,
-      modelCooldowns: [...entry.modelCooldowns.entries()].filter(([, until]) => until > now)
-        .map(([model, until]) => ({ model, until: new Date(until).toISOString() }))
+      modelCooldowns: [...entry.modelCooldowns.entries()].filter(([, cooldown]) => cooldown.until > now)
+        .map(([model, cooldown]) => ({ model, until: new Date(cooldown.until).toISOString() }))
     }));
   }
 

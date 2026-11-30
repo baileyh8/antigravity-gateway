@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.7.1-bailey.52 - 2026-11-30
+
+- Responses 续接按调用 ID 和响应分支校验工具回执。客户端显式重建历史时，网关可恢复同一授权会话中已核实的待回执工具调用，保留签名，并避免重复追加相同的起始指令。
+- Responses validates tool outputs against their call IDs and response branch. When a client rebuilds history, the gateway can restore verified pending calls within the same authorized session, retain signatures, and avoid duplicating replayed leading instructions.
+- 默认工具适配按完整声明匹配文件操作，未知工具使用原 Schema。三协议统一处理生成参数别名和文本块，校验声明冲突，Chat 转发保留串行工具约束。离线诊断按端点和请求体判断协议。工具计数改为线性扫描。
+- Match file operations by declaration and preserve unknown tools through their source schemas. Normalize generation controls and text blocks across protocols, reject conflicting declarations, and retain the serial-tool constraint on Chat. Offline diagnostics use the endpoint and body shape. Tool counting takes linear time.
+- 缺少结构化账号限流证据的生成 429 立即返回，保留安全首错和有效退避，不换入口或账号，不给账号加冷却。
+- A generation 429 without structured account throttling evidence returns the safe first error and valid backoff before endpoint or account failover, with no account cooldown.
+- Chat Completions 和 Responses 在转发前校验消息结构。保留文本指令顺序、工具 ID 和回执对应关系，无法保真转换的指令返回结构化 400。
+- Chat Completions and Responses validate message shapes before forwarding. Text instruction order and tool receipt IDs are preserved. Instruction shapes that cannot be translated losslessly return a structured 400.
+
+- Chat SSE 和 Responses 保留当次及同账号、同模型首个上游 429 的脱敏证据。错误来源、上游 `Retry-After` 和本地剩余冷却各有独立字段。相同请求可回传网关签发的 `retry_id`，在原冷却仍适用时取得首因。
+- Preserve safe evidence for the current and first upstream 429 on the same account and model in Chat SSE and Responses. The source, upstream `Retry-After`, and local cooldown each have their own field. Clients can replay a gateway-issued `retry_id` on the same request while its original cooldown still applies.
+- 上游 HTTP 200 流内的数字 RPC code 8 按限流投影，保留原 HTTP 状态和 SSE 终止事件。调度与诊断共用 `Retry-After` 校验。普通及容量 503 的对客消息与调试日志省略上游原文。
+- Project numeric RPC code 8 as rate limiting within an upstream HTTP 200 stream while preserving the existing HTTP status and SSE terminal events. Scheduling and diagnostics share `Retry-After` validation. Ordinary and capacity 503 responses and debug logs omit upstream error text.
+
 ## 1.7.1-bailey.51 - 2026-11-27
 
 - 管理后台统一显示完整账号邮箱，覆盖账号卡片、仪表盘、编辑与删除确认、授权完成提示、用量、请求/诊断日志及 CSV 导出；搜索可匹配完整邮箱。管理 API 增加 `email` 字段，保留旧 `emailMasked` 字段兼容既有调用方，运行诊断文件仍使用脱敏标识。

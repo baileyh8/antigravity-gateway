@@ -51,7 +51,7 @@ test('first upstream 429 retains only safe fields despite retries and a successf
     fetchImpl: async () => {
       attempts++;
       if (attempts === 1) return Response.json({ error: upstreamError }, { status: 429, headers: { 'Retry-After': '0.002' } });
-      if (attempts === 2) return Response.json({ error: { code: 429 } }, { status: 429, headers: { 'Retry-After': 'private header' } });
+      if (attempts === 2) return Response.json({ error: { ...upstreamError, details: [upstreamError.details[2]] } }, { status: 429, headers: { 'Retry-After': 'private header' } });
       return Response.json(upstream('STOP'));
     }
   });

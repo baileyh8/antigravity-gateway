@@ -8,7 +8,7 @@
 >
 > **With sincere thanks to LeeFeee and every upstream contributor.** This repository is an independently maintained fork of [LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway), developed around a separated proxy core and standalone management service. Original protocol work, project history, copyright attribution, and the [MIT license](LICENSE) are preserved.
 
-**当前版本：`1.7.1-bailey.51`** · 代理基座与独立后台（Proxy core + separate admin）
+**当前版本：`1.7.1-bailey.52`** · 代理基座与独立后台（Proxy core + separate admin）
 
 - **代理基座（根目录）**：承担协议转换、直连传输、账号凭据、API 密钥、出口代理、额度调度与请求日志。npm 安装包仅包含基座。
 - **独立管理后台（`manager/`）**：提供静态前端 `/admin/` 和独立 Node 管理 API，通过回环 `/_admin/v1` 访问基座，涵盖看板、账号卡片（完整邮箱、健康/TOS、套餐、启停、额度与重置时间、代理绑定、备注）、用量、日志、模型、密钥和设置（含代理管理）。账号筛选为平铺按钮。安装部署见 [manager/README.md](manager/README.md)。
@@ -244,6 +244,8 @@ curl http://127.0.0.1:9897/v1/models
 
 如果你使用 **Pi、OpenClaw、OpenCode** 或自研 Agent 框架，遇到系统提示词拒答、工具调用名/参数不兼容、思考参数报错或会话签名丢失等问题，请按 [客户端适配指南（docs/client-adaptation-guide.md）](docs/client-adaptation-guide.md) 抓包排查并按需 fork 扩展，不要盲目改写未知客户端的指令模板。
 
+匿名客户端和经 Magpie 转发的请求按实际 API 端点解析。网关按工具声明选择参数视图，并从顶层或 `generationConfig` / `generation_config` 提取输出上限、采样参数和停止序列。等价声明合并，冲突值返回 400。工具参数里的业务字段按原 Schema 保留。离线诊断支持记录中的 `path`、`url` 或显式 `--protocol`；只有普通 `messages` 的样本会显示 `protocolSource: "fallback"`。
+
 ### 模型、思考与多模态
 
 #### 动态模型目录与思考参数
@@ -316,7 +318,9 @@ python3 skills/antigravity-video-understanding/scripts/analyze_video.py \
 #### 会话亲和与容错
 
 - **亲和窗口与轮换**：按「路由会话 × 账号 × 模型组」计数，固定窗口 **5 小时**（`ANTIGRAVITY_AFFINITY_TTL_SECONDS`），默认连续 **20 次成功模型请求**后重选账号；该组任一有效窗口 ≤ 20% 时缩短为 **5 次**，以先到达者为准。支持显式请求头 `x-client-id`/`x-agent-id`、`x-session-id`/`x-conversation-id`、`x-parent-session-id`、`x-routing-affinity-id`（原始标识仅留本地，上游仅接收不可逆哈希）。
-- **容量 503 与限流保护**：明确的 `MODEL_CAPACITY_EXHAUSTED`（503）及无配额细节的 `RESOURCE_EXHAUSTED`（429）不再在入口与账号间立即重试放大，而是按模型进入冷却并保留上游 `Retry-After`，不误判账号失效或降级模型。直连 Responses 默认等上游接受后再开启 SSE；旧客户端如需提前开流可传 `X-AGY-Defer-Stream-Start: 0`。
+- **容量 503 与限流保护**：明确的 `MODEL_CAPACITY_EXHAUSTED`（503）按模型冷却。缺少结构化账号限流证据的上游 429 直接返回，保留安全首错和有效退避提示，当前请求停止切入口和换账号。明确的账号限流继续按模型调度。直连 Responses 默认等上游接受后再开启 SSE；旧客户端如需提前开流可传 `X-AGY-Defer-Stream-Start: 0`。
+- **429 错误证据**（开发中）：Chat SSE 和 Responses 的错误对象用 `error_source` 区分 `upstream` 和 `gateway`。受支持的结构化 code、status、直接 `ErrorInfo.reason` 和有效的原始上游 `Retry-After` 放在 `upstream_*` 字段中。实际剩余冷却使用 `local_cooldown_seconds`；`first_upstream_429` 记录当前请求内同账号、同模型的首个拒绝。收到 `retry_id` 的客户端可在相同请求上用 `X-AGY-Retry-Id` 回传。只有请求仍被该次冷却阻止且归属匹配时，本地 429 才附上首因。
+  上游 HTTP 200 流内只给数字 RPC code 8 时，错误体中的 `status` 为网关判定的 429，`upstream_http_status` 为 200，`upstream_code` 为 8。`upstream_status` 仅在上游提供受支持的文本状态时出现。
 - **认证与风控隔离**：认证失效、访问受限或 Google 安全核验会将账号标记异常并暂停派发；重新授权后自动恢复，也可在管理后台执行不消耗 Token 的“重新检测”。
 
 #### 账号独立代理与管理后台
@@ -470,7 +474,7 @@ The default `direct` transport talks directly to Cloud Code without the `agy` Ag
 
 > Unofficial project intended for learning, compatibility research, and personal testing. Upstream plans, quotas, regional rules, and terms of service always apply. See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/baileyh8/antigravity-gateway/releases) for full version history.
 
-Key capabilities in `1.7.1-bailey.51`:
+Key capabilities in `1.7.1-bailey.52`:
 
 - **Full protocol coverage with live streaming**: Exposes Anthropic Messages (`/v1/messages`), OpenAI Responses (`/v1/responses`), and Chat Completions (`/v1/chat/completions`). In direct mode, Anthropic and Responses stream text and thinking deltas live even when tools are declared, emitting thought-signature carriers and tool calls in order before completion.
 - **Native Go transport aligned with agy CLI 1.5.9**: Bundles verified native helper binaries for 6 OS/arch targets (no Go toolchain required for normal installs; `npm run build:native` requires Go 1.27.2). Model RPCs use HTTP/1.1 while OAuth refreshes use HTTP/2, with isolated helper reuse per account proxy. See [docs/agy-1.5.9-compatibility.md](docs/agy-1.5.9-compatibility.md).
@@ -630,6 +634,8 @@ codex
 
 For third-party or custom clients (such as **Pi, OpenClaw, or OpenCode**), follow [docs/client-adaptation-guide.md](docs/client-adaptation-guide.md) to capture traffic, isolate protocol vs. framework issues, and build clean fork adapters without guessing on unknown prompt layouts.
 
+The endpoint selects the protocol for anonymous and Magpie-forwarded requests. Tool views depend on the declaration. Output limits, sampling controls and stop sequences can be supplied at the top level or inside `generationConfig` / `generation_config`. Equivalent values merge, conflicting values return 400, and tool arguments retain their own schema. Offline diagnostics accept a captured `path` or `url`, or an explicit `--protocol`. An ambiguous messages-only sample reports `protocolSource: "fallback"`.
+
 ### Models, thinking & multimodal
 
 #### Live model catalog & thinking controls
@@ -678,7 +684,9 @@ curl http://127.0.0.1:9897/v1/files \
 
 - **Quota groups & reserves**: Gemini, Claude/GPT, and Argon are tracked independently. Accounts stop receiving new work for a group when a valid **5h window is ≤ 10%** or **weekly window is ≤ 5%** (`429 quota_reserve_reached` when all accounts hit reserve). Usable headroom `(remaining - reserve) / (1 - reserve)` compares the tighter window first, then the other window, breaking ties by configured weight. Active-account quota summaries refresh every 1 min (15s at ≤ 20% remaining), with ~30 min full refreshes.
 - **Sticky affinity & failure protection**: Affinity tracks `(routing session, account, model group)` over a fixed **5-hour** window (`ANTIGRAVITY_AFFINITY_TTL_SECONDS`) and rebalances after **20 successful model requests** (**5** when any valid window of the group is ≤ 20%), whichever comes first. Explicit `x-client-id`/`x-agent-id`, `x-session-id`/`x-conversation-id`, `x-parent-session-id`, and `x-routing-affinity-id` headers stay local (only irreversible hashes go upstream).
-- **Capacity 503 & deferred stream start**: Explicit `MODEL_CAPACITY_EXHAUSTED` (503) and unspecified `RESOURCE_EXHAUSTED` (429) apply model-scoped cooldowns without amplifying retries across endpoints/accounts. Direct Responses defers SSE headers until upstream acceptance by default (`X-AGY-Defer-Stream-Start: 0` restores early streaming).
+- **Capacity 503 & deferred stream start**: Explicit `MODEL_CAPACITY_EXHAUSTED` (503) applies a model-scoped cooldown. An upstream 429 without structured account throttling evidence ends the request before endpoint or account failover, preserving safe first-error evidence and valid upstream backoff. Confirmed account throttling retains model-scoped scheduling. Direct Responses defers SSE headers until upstream acceptance by default (`X-AGY-Defer-Stream-Start: 0` restores early streaming).
+- **429 error evidence** (unreleased): Chat SSE and Responses error objects use `error_source` to identify `upstream` or `gateway` refusals. The `upstream_*` fields carry supported structured codes and statuses, a direct `ErrorInfo.reason` when available, and a valid original upstream `Retry-After`. The `local_cooldown_seconds` field carries the remaining pool cooldown. The `first_upstream_429` object describes the first refusal for the same account and model in the current request. Clients can echo a returned `retry_id` in `X-AGY-Retry-Id` on an identical request to recover that evidence when the same cooldown still governs the local refusal.
+  If an upstream HTTP 200 stream reports numeric RPC code 8 alone, the error body carries gateway `status: 429`, `upstream_http_status: 200`, and `upstream_code: 8`. The `upstream_status` field appears only when the upstream supplies a supported textual status.
 - **Per-account proxies & standalone admin**: Manage HTTP/HTTPS CONNECT proxies and inline account enable/pause switches in `/admin/accounts/` (see [manager/README.md](manager/README.md)). Bound accounts route chat, images, discovery, OAuth refresh, and quota through the assigned proxy and never fall back to direct access. Bindings live in `proxies.json` (`0600`). Legacy `/dashboard` routes are removed (404); keep loopback `/_admin/v1` blocked on public reverse proxies.
 - **Multi-key & trusted proxies**: Enable `AGY_MULTI_KEY=1` to manage per-client keys, model allowlists, and IP allowlists in `/admin/keys/`, then remove legacy `ANTIGRAVITY_GATEWAY_API_KEY`. `ANTIGRAVITY_TRUST_PROXY` defaults to loopback (`127.0.0.1/8,::1`) and extracts the rightmost untrusted `X-Forwarded-For` hop for allowlists and request logs (set `off` when exposed directly without a reverse proxy).
 

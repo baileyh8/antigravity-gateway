@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('node:fs');
-const { normalizeAnthropic, normalizeChat, normalizeResponses } = require('./protocol');
+const { GatewayError, normalizeAnthropic, normalizeChat, normalizeResponses } = require('./protocol');
 const { capturedNativeClient } = require('./agy-client-profile');
 const { sanitizeClientIdentity } = require('./client-identity');
 const { capturedInstructionProfile } = require('./client-instruction-profile');
@@ -17,26 +17,53 @@ function normalizeHeaders(headers) {
   return out;
 }
 
-function detectProtocol(body, headers, explicit = '') {
-  const forced = String(explicit || '').trim().toLowerCase();
-  if (['anthropic', 'responses', 'chat'].includes(forced)) return forced;
-  if (body && typeof body === 'object') {
-    if (body.input !== undefined || body.instructions !== undefined || body.previous_response_id !== undefined) return 'responses';
-    if (headers['anthropic-version'] || headers['x-claude-code-session-id'] || Array.isArray(body.tools) && body.tools.some(t => t && 'input_schema' in t)) {
-      return 'anthropic';
+const ENDPOINT_PROTOCOLS = new Map([
+  ['/v1/messages', 'anthropic'], ['/v1/responses', 'responses'],
+  ['/backend-api/codex/responses', 'responses'], ['/v1/chat/completions', 'chat']
+]);
+
+function protocolSelection(body, explicit, endpoint) {
+  if (explicit) {
+    const protocol = String(explicit).trim().toLowerCase();
+    if (!['anthropic', 'responses', 'chat'].includes(protocol)) {
+      throw new GatewayError('诊断协议须为 anthropic、responses 或 chat。', { code: 'invalid_protocol', status: 400 });
     }
+    return { protocol, source: 'explicit' };
   }
-  return 'chat';
+  if (typeof endpoint === 'string' && URL.canParse(endpoint, 'http://localhost')) {
+    const path = new URL(endpoint, 'http://localhost').pathname.replace(/\/$/, '');
+    const protocol = ENDPOINT_PROTOCOLS.get(path);
+    if (protocol) return { protocol, source: 'endpoint' };
+  }
+  const tools = Array.isArray(body?.tools) ? body.tools : [];
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const responses = body?.input !== undefined || body?.instructions !== undefined || body?.previous_response_id !== undefined;
+  const anthropic = body?.system !== undefined || tools.some(t => t?.input_schema !== undefined)
+    || messages.some(m => Array.isArray(m?.content) && m.content.some(p => ['tool_use', 'tool_result', 'thinking', 'redacted_thinking'].includes(p?.type)));
+  const chat = tools.some(t => t?.function !== undefined)
+    || messages.some(m => m?.tool_calls !== undefined || m?.role === 'tool');
+  if ((responses && body?.messages !== undefined) || (!responses && chat && anthropic)) {
+    throw new GatewayError('样本带有多个协议的结构，请按原请求端点指定 --protocol。', { code: 'ambiguous_protocol', status: 400 });
+  }
+  if (responses) return { protocol: 'responses', source: 'body' };
+  if (anthropic) return { protocol: 'anthropic', source: 'body' };
+  if (chat) return { protocol: 'chat', source: 'body' };
+  return { protocol: 'chat', source: 'fallback' };
 }
 
-function diagnoseClientRequest(input = {}) {
+function detectProtocol(body, _headers, explicit = '') {
+  return protocolSelection(body, explicit).protocol;
+}
+
+function diagnoseClientRequest(input = {}, options = {}) {
   const envelope = input && typeof input === 'object' && input.body && typeof input.body === 'object'
     ? input
     : { body: input, headers: {} };
   const headers = normalizeHeaders(envelope.headers);
   const body = envelope.body || {};
-  const protocol = detectProtocol(body, headers, envelope.protocol);
-  const model = String(envelope.model || body.model || 'gemini-4-neon-high');
+  const selection = protocolSelection(body, options.protocol || envelope.protocol, envelope.path || envelope.url);
+  const protocol = selection.protocol;
+  const model = String(options.model || envelope.model || body.model || 'gemini-4-neon-high');
   const req = { headers };
 
   const normalized = protocol === 'anthropic'
@@ -56,10 +83,10 @@ function diagnoseClientRequest(input = {}) {
   };
   const wire = buildDirectRequest(normalized, model, 'diagnose-project', 'diagnose-session', '', null, native);
 
-  const toolRecords = Array.isArray(native.toolAdapter?.records) ? native.toolAdapter.records : [];
+  const toolRecords = new Map((native.toolAdapter?.records || []).map(record => [record.clientName, record]));
   const toolViews = { direct: 0, json: 0, native: 0, service: 0, legacy: 0 };
   const tools = (normalized.tools || []).filter(t => !t.internal).map((tool) => {
-    const record = toolRecords.find(r => r.clientName === tool.name);
+    const record = toolRecords.get(tool.name);
     const views = Array.isArray(record?.views) ? record.views.map(v => ({ name: v.wireName || v.name || '', mode: v.mode || '' })) : [];
     for (const v of views) {
       if (v.mode === 'mcp-direct') toolViews.direct++;
@@ -82,6 +109,7 @@ function diagnoseClientRequest(input = {}) {
   const generation = wire?.request?.generationConfig || {};
   return {
     protocol,
+    protocolSource: selection.source,
     model,
     headersSeen: {
       userAgent: String(headers['user-agent'] || ''),
@@ -119,7 +147,7 @@ function diagnoseClientRequest(input = {}) {
 function diagnoseRequestFile(filePath, options = {}) {
   const raw = filePath === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(filePath, 'utf8');
   const parsed = JSON.parse(raw);
-  return diagnoseClientRequest({ ...parsed, ...(options.protocol ? { protocol: options.protocol } : {}), ...(options.model ? { model: options.model } : {}) });
+  return diagnoseClientRequest(parsed, options);
 }
 
 module.exports = { diagnoseClientRequest, diagnoseRequestFile, detectProtocol };

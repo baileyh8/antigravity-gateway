@@ -6,6 +6,7 @@ const path = require('node:path');
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
 const { reverseLines, forwardLines } = require('./log-reader');
 const { resolveClientIp } = require('./client-ip');
+const { safeRetryAfter } = require('./agy-upstream-error');
 const { pipeline } = require('node:stream/promises');
 const { AsyncLocalStorage } = require('node:async_hooks');
 
@@ -36,20 +37,7 @@ const UPSTREAM_429_DETAIL_TYPES = new Map([
   ['type.googleapis.com/google.rpc.QuotaFailure', 'QuotaFailure']
 ]);
 
-function safeRetryAfter(raw) {
-  if (typeof raw !== 'string') return null;
-  const value = raw.trim();
-  if (/^\d{1,9}(?:\.\d{1,6})?$/.test(value)) return value;
-  if (!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return null;
-  const time = Date.parse(value);
-  return Number.isFinite(time) && new Date(time).toUTCString() === value ? value : null;
-}
-
-function recordUpstream429(response, body) {
-  const entry = requestContext();
-  if (!entry) return;
-  entry.upstream429Count = (entry.upstream429Count || 0) + 1;
-  if (entry.firstUpstream429) return;
+function safeUpstream429(response, body) {
   let parsed = body;
   if (typeof body === 'string') {
     try { parsed = body.length <= 65_536 ? JSON.parse(body) : null; }
@@ -67,12 +55,34 @@ function recordUpstream429(response, body) {
     }
     details.push(safe);
   }
-  entry.firstUpstream429 = {
+  return {
     httpStatus: response?.status === 429 ? 429 : response?.status === 200 ? 200 : null,
     retryAfter: safeRetryAfter(response?.headers?.get('retry-after')),
     rpcStatus: error?.status === 'RESOURCE_EXHAUSTED' ? error.status : null,
     rpcCode: error?.code === 8 || error?.code === 429 ? error.code : null,
     details
+  };
+}
+
+function observeUpstream429(provider, model, owner) {
+  const entry = requestContext();
+  let first, scope;
+  return (response, body) => {
+    const current = safeUpstream429(response, body);
+    if (entry) {
+      entry.upstream429Count = (entry.upstream429Count || 0) + 1;
+      entry.firstUpstream429 ||= current;
+      if (owner) {
+        scope ||= crypto.createHash('sha256').update(JSON.stringify([model, owner])).digest('hex');
+        entry.upstream429Scopes ||= new WeakMap();
+        let scopes = entry.upstream429Scopes.get(provider);
+        if (!scopes) entry.upstream429Scopes.set(provider, scopes = new Map());
+        if (!scopes.has(scope)) scopes.set(scope, current);
+        first = scopes.get(scope);
+      }
+    }
+    first ||= current;
+    return { upstream429: current, firstUpstream429: first };
   };
 }
 
@@ -227,7 +237,12 @@ class RequestLog {
       ...(entry.upstreamFailures?.length ? { upstreamFailures: entry.upstreamFailures } : {}),
       ...(entry.emptyUpstreamResponse ? { emptyUpstreamResponse: true } : {}),
       ...(entry.conversion ? { conversion: entry.conversion } : {}),
-      ...(entry.firstUpstream429 ? { upstream429: entry.firstUpstream429, upstream429Count: entry.upstream429Count } : {})
+      ...(entry.rateLimit ? {
+        rateLimit: entry.rateLimit,
+        upstreamGenerationAttempts: entry.upstreamGenerationAttempts || 0
+      } : {}),
+      ...(entry.firstUpstream429 ? { upstream429: entry.firstUpstream429 } : {}),
+      ...(entry.firstUpstream429 || entry.rateLimit ? { upstream429Count: entry.upstream429Count || 0 } : {})
     });
     if (this.pendingBytes + Buffer.byteLength(line) > 256 * 1024) { this.dropped = (this.dropped || 0) + 1; return; }
     const bucket = this.pending.get(day) || [];
@@ -397,7 +412,7 @@ class RequestLog {
   }
 }
 
-module.exports = { RequestLog, requestContext, runRequestLog, recordUpstream429, recordUpstreamFailure, recordConversionSummary };
+module.exports = { RequestLog, requestContext, runRequestLog, observeUpstream429, recordUpstreamFailure, recordConversionSummary };
 
 if (!isMainThread && workerData) {
   const log = Object.create(RequestLog.prototype);

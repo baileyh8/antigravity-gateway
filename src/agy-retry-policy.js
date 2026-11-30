@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { upstreamError } = require('./agy-upstream-error');
 
 // agy 1.4.2 / Flash High: observed on the wire with controlled HTTP
 // errors and real CLI restart/recovery. Do not extrapolate to other models,
@@ -10,9 +11,7 @@ const CAPTURED_MODEL = 'gemini-3.8-flash-high';
 
 function retryInfoMs(status, body) {
   if (status !== 429 && status !== 503) return 0;
-  let parsed;
-  try { parsed = JSON.parse(body); } catch { return 0; }
-  const details = parsed?.error?.details;
+  const details = upstreamError(body)?.details;
   if (!Array.isArray(details)) return 0;
   const info = details.find(value => value?.['@type'] === 'type.googleapis.com/google.rpc.RetryInfo');
   const duration = info?.retryDelay;

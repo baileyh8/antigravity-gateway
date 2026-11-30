@@ -30,8 +30,8 @@ const { nativeSchema } = require('./agy-request-profile');
 const { cleanToolSchema } = require('./legacy-tool-schema');
 const { CAPTURED_MODEL, nativeRetryDecision, nativeRetryDelayMs, retryInfoMs } = require('./agy-retry-policy');
 const { GatewayError, upstreamTermination, validateToolChoice, readThoughtSignature, toolNarrationInstruction } = require('./protocol');
-const { isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure } = require('./agy-upstream-error');
-const { requestContext, recordUpstream429, recordUpstreamFailure, recordConversionSummary } = require('./request-log');
+const { isModelCapacityFailure, hasAccountRateLimitEvidence, upstreamError, selectGenerationFailure, safeRetryAfter } = require('./agy-upstream-error');
+const { requestContext, observeUpstream429, recordUpstreamFailure, recordConversionSummary } = require('./request-log');
 const { hasToolResultHistory } = require('./tool-history');
 
 const DEFAULT_BASE_URL = 'https://cloudcode-pa.googleapis.com';
@@ -55,8 +55,8 @@ const NATIVE_HTTP_ERROR_STATUSES = new Set([400, 429, 500, 502, 503, 504]);
 const NATIVE_CHECKPOINT_RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 class DirectProviderError extends Error {
-  constructor(message, { code = 'direct_provider_error', status = 502, details, cause, retryAfterMs } = {}) {
-    const contextExceeded = code === 'direct_upstream_error'
+  constructor(message, { code = 'direct_provider_error', status = 502, details, cause, retryAfterMs, upstream429, firstUpstream429, accountRateLimit } = {}) {
+    const contextExceeded = status !== 429 && code === 'direct_upstream_error'
       && /context_(?:length|window)_exceeded|input token count exceeds the maximum|maximum context length is \d+ tokens|prompt is too long/i
         .test(`${message} ${details || ''}`);
     super(contextExceeded ? '上下文超过模型输入上限，请压缩会话后重试。' : message, { cause });
@@ -64,7 +64,13 @@ class DirectProviderError extends Error {
     this.code = contextExceeded ? 'context_length_exceeded' : code;
     this.status = contextExceeded ? 400 : status;
     this.details = details;
+    if (code === 'direct_upstream_error' && status === 503) this.upstream503 = true;
     if (retryAfterMs > 0) this.retryAfterMs = retryAfterMs;
+    if (upstream429) {
+      this.upstream429 = upstream429;
+      this.firstUpstream429 = firstUpstream429;
+    }
+    if (accountRateLimit !== undefined) this.accountRateLimit = accountRateLimit;
   }
 }
 
@@ -175,13 +181,9 @@ function upstreamErrorMessage(text) {
 }
 
 function retryAfterMs(response, attempt, baseMs) {
-  const raw = String(response?.headers?.get?.('retry-after') || '').trim();
+  const value = safeRetryAfter(response?.headers?.get?.('retry-after'));
   let headerMs = 0;
-  if (/^\d+(?:\.\d+)?$/.test(raw)) headerMs = Number(raw) * 1000;
-  else if (raw) {
-    const at = Date.parse(raw);
-    if (Number.isFinite(at)) headerMs = Math.max(0, at - Date.now());
-  }
+  if (value !== null) headerMs = /^\d/.test(value) ? Number(value) * 1000 : Math.max(0, Date.parse(value) - Date.now());
   if (baseMs === 0) return headerMs;
   const exponential = baseMs * (2 ** attempt);
   const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(baseMs / 3)));
@@ -327,7 +329,17 @@ function* buildDirectRequestSteps(normalized, model, projectId, sessionId, repai
   native.clientIdentity = identity.metadata.profile;
   native.toolAdapter = yield prepareTools(identity.normalized, { ...native, sourceTools, clientIdentity: identity.metadata.profile });
   const log = requestContext();
-  if (log) { log.toolCount = sourceTools.filter(t => !t.internal).length; log.mappedCount = native.toolAdapter.records.filter(r => !sourceTools.find(t => t.name === r.clientName)?.internal).length; }
+  if (log) {
+    const internal = sourceTools.filter(tool => tool.internal);
+    log.toolCount = sourceTools.length - internal.length;
+    log.mappedCount = native.toolAdapter.records.length;
+    if (internal.length) {
+      const internalNames = new Set(internal.map(tool => tool.name));
+      for (const record of native.toolAdapter.records) {
+        if (internalNames.has(record.clientName)) log.mappedCount--;
+      }
+    }
+  }
   normalized = native.toolAdapter.normalized;
   const structured = yield prepareStructured(normalized, native);
   normalized = structured.normalized;
@@ -453,20 +465,25 @@ function imageFromResponse(value, requestedModel = IMAGE_MODEL) {
   };
 }
 
-async function consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response) {
+async function consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response, observe429) {
   if (!value || typeof value !== 'object') return;
   const rpcError = value.error || value.response?.error;
-  if (rpcError && (rpcError.status === 'RESOURCE_EXHAUSTED' || rpcError.code === 429 || rpcError.code === 8)) {
-    recordUpstream429(response, value);
-  }
   if (rpcError) {
     const details = redact(compact({ error: rpcError }));
     const rpcStatuses = { RESOURCE_EXHAUSTED: 429, UNAVAILABLE: 503, UNAUTHENTICATED: 401, PERMISSION_DENIED: 403, INVALID_ARGUMENT: 400 };
     const numeric = Number(rpcError.code);
-    const status = rpcStatuses[rpcError.status] || (numeric >= 400 && numeric <= 599 ? numeric : 502);
+    // gRPC RESOURCE_EXHAUSTED can arrive as numeric code 8 alone in an
+    // accepted stream. Keep the upstream HTTP status as separate evidence.
+    const rpcStatus = typeof rpcError.status === 'string' && Object.hasOwn(rpcStatuses, rpcError.status)
+      ? rpcStatuses[rpcError.status] : null;
+    const status = rpcStatus
+      ?? (rpcError.code === 8 ? 429 : numeric >= 400 && numeric <= 599 ? numeric : 502);
+    const rateLimit = status === 429 || rpcError.code === 429 || rpcError.code === 8
+      ? observe429?.(response, value) : undefined;
     recordUpstreamFailure(response || { status: 200 }, details);
     throw new DirectProviderError('Antigravity 直连上游返回错误。', {
-      code: 'direct_upstream_error', status, details,
+      code: 'direct_upstream_error', status, details, ...rateLimit,
+      accountRateLimit: status === 429 ? hasAccountRateLimitEvidence(rpcError) : undefined,
       retryAfterMs: Math.max(retryInfoMs(status, details), response ? retryAfterMs(response, 0, 0) : 0)
     });
   }
@@ -930,6 +947,8 @@ class DirectAntigravityProvider {
     }
     if (model !== CAPTURED_IMAGE_MODEL && !this.modelsDiscoveredAt) await this.listModels(signal);
     assertImageModel(model, this.imageModelCatalog());
+    const log = requestContext();
+    const observe429 = observeUpstream429(this, model);
     let token = await this.access(signal);
     let project = await this.project(signal, token);
     const requestBody = {
@@ -958,6 +977,7 @@ class DirectAntigravityProvider {
       }
       onUpstreamAttempt?.({ phase: 'start', base, model });
       try {
+        if (log) log.upstreamGenerationAttempts = (log.upstreamGenerationAttempts || 0) + 1;
         const response = await this.fetchImpl(`${base}${GENERATE_PATH}`, {
           method: 'POST', signal,
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
@@ -980,7 +1000,9 @@ class DirectAntigravityProvider {
           lastFailure = { error };
           continue;
         }
-        const text = await readBody(response);
+        let text, rateLimit;
+        try { text = await readBody(response); }
+        finally { if (response.status === 429) rateLimit = observe429(response, text); }
         if (response.ok) {
           let body;
           try { body = JSON.parse(text || '{}'); }
@@ -990,7 +1012,7 @@ class DirectAntigravityProvider {
           return image;
         }
         const detail = upstreamErrorMessage(text);
-        lastFailure = { response, status: response.status, detail, diagnostic: redact(text) };
+        lastFailure = { response, status: response.status, detail, diagnostic: redact(text), rateLimit };
         // A confirmed account/model quota reset cannot recover by changing
         // hosts. Hand the original 429 to the pool before a later transport
         // failure can replace it and lose the model-specific reset time.
@@ -1013,7 +1035,7 @@ class DirectAntigravityProvider {
         }
         if (hardQuota) {
           throw new DirectProviderError(detail ? `Antigravity 上游生图失败：${detail}` : 'Antigravity 上游生图失败。', {
-            code: 'direct_image_upstream_error', status: 429, details: lastFailure.diagnostic
+            code: 'direct_image_upstream_error', status: 429, details: lastFailure.diagnostic, ...rateLimit
           });
         }
         if (response.status !== 429 && response.status < 500) {
@@ -1026,7 +1048,8 @@ class DirectAntigravityProvider {
     }
     if (lastFailure?.error) throw lastFailure.error;
     throw new DirectProviderError(lastFailure?.detail ? `Antigravity 上游生图失败：${lastFailure.detail}` : 'Antigravity 上游生图失败。', {
-      code: 'direct_image_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || lastFailure?.detail
+      code: 'direct_image_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || lastFailure?.detail,
+      ...lastFailure?.rateLimit
     });
   }
 
@@ -1046,7 +1069,7 @@ class DirectAntigravityProvider {
     const owner = this.sessionOwner(auth);
     const scope = auxiliaryScope === 'compaction' ? '' : auxiliaryScope;
     return this.sessionStore.transact(owner, sessionId ? `${sessionId}\0${scope}` : '', signal,
-      (state, checkpoint) => this.sendInSession(normalized, model, options, state, checkpoint));
+      (state, checkpoint) => this.sendInSession(normalized, model, options, state, checkpoint, owner));
   }
 
   async ensureCompletionBudgetCatalog(normalized, model) {
@@ -1062,7 +1085,11 @@ class DirectAntigravityProvider {
     await this.completionBudgetCatalog;
   }
 
-  async sendInSession(normalized, model, { signal, sessionId, auxiliaryScope = '', nativeCompaction = '', nativeClientProfile = '', repairInstruction = '', onDelta, onThinkingDelta, onUpstreamAttempt, onUpstreamAccepted, clientProjection } = {}, nativeState, checkpoint) {
+  async sendInSession(normalized, model, { signal, sessionId, auxiliaryScope = '', nativeCompaction = '', nativeClientProfile = '', repairInstruction = '', onDelta, onThinkingDelta, onUpstreamAttempt, onUpstreamAccepted, clientProjection } = {}, nativeState, checkpoint, owner) {
+    // Managed providers are account instances; the owner also distinguishes
+    // credential changes on the shared local fallback provider.
+    const log = requestContext();
+    const observe429 = observeUpstream429(this, model, owner);
     await this.ensureCompletionBudgetCatalog(normalized, model);
     let token = await this.access(signal);
     let project = await this.project(signal, token);
@@ -1152,6 +1179,7 @@ class DirectAntigravityProvider {
       onUpstreamAttempt?.({ phase: 'start', base, model });
       try {
         attempted = true;
+        if (log) log.upstreamGenerationAttempts = (log.upstreamGenerationAttempts || 0) + 1;
         const response = await this.fetchImpl(url, {
           method: 'POST', signal,
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
@@ -1177,7 +1205,7 @@ class DirectAntigravityProvider {
     capacityFailure = undefined;
     requestRounds:
     for (let retry = 0; retry <= retryLimit(); retry += 1) {
-      for (const base of bases) {
+      for (const [baseIndex, base] of bases.entries()) {
         let candidate;
         try {
           candidate = await attempt(base, false);
@@ -1197,13 +1225,22 @@ class DirectAntigravityProvider {
           onUpstreamAccepted?.();
           break requestRounds;
         }
-        let text;
+        let text, rateLimit;
         try { text = await readBody(candidate); }
-        finally { if (candidate.status === 429) recordUpstream429(candidate, text); }
+        catch (error) {
+          if (candidate.status !== 429 || signal?.aborted) throw error;
+          // The HTTP refusal was already observed. A broken error body cannot
+          // establish account quota or turn that refusal into transport failover.
+        }
+        finally { if (candidate.status === 429) rateLimit = observe429(candidate, text); }
         const detail = upstreamErrorMessage(text);
-        lastFailure = { response: candidate, status: candidate.status, detail, diagnostic: redact(text) };
+        const rejected = candidate.status === 429;
+        const accountRateLimit = rejected ? hasAccountRateLimitEvidence(upstreamError(text)) : undefined;
+        const headerWaitMs = rejected ? retryAfterMs(candidate, 0, 0) : 0;
+        const upstreamWaitMs = rejected ? Math.max(headerWaitMs, retryInfoMs(429, text)) : 0;
+        lastFailure = { response: candidate, status: candidate.status, detail, diagnostic: redact(text), rateLimit, accountRateLimit, upstreamWaitMs };
         if (isModelCapacityFailure(candidate.status, text)) capacityFailure = lastFailure;
-        recordUpstreamFailure(candidate, text, bases.indexOf(base) + 1);
+        recordUpstreamFailure(candidate, text, baseIndex + 1);
         const decision = nativeRetry ? nativeRetryDecision(candidate.status, text) : null;
         if (!decision) nativeRetry = false;
         // Captured alternating 503 / response-read failures share one native
@@ -1223,20 +1260,19 @@ class DirectAntigravityProvider {
         } else if (native.checkpoint && NATIVE_CHECKPOINT_RETRY_STATUSES.has(candidate.status)) {
           retryStepPending = true;
         }
-        // An unspecified exhaustion is not evidence that another endpoint or
-        // account can serve this payload. Return it once and let the caller
-        // observe the cooldown instead of amplifying a single rejected request.
+        // Unattributed 429s stop before endpoint failover or another retry.
+        // Timing is a backoff hint and does not identify the account as limited.
         if (isModelCapacityFailure(candidate.status, text)
-          || isUnspecifiedResourceExhaustion(candidate.status, text)
-          || (candidate.status === 429 && Math.max(retryAfterMs(candidate, 0, 0), retryInfoMs(429, text)) > 30_000)) {
+          || (rejected && (!accountRateLimit || upstreamWaitMs > 30_000))) {
           break requestRounds;
         }
-        lastFailure.nativeMinimumMs = decision?.minimumMs || 0;
+        lastFailure.nativeMinimumMs = Math.max(decision?.minimumMs || 0, upstreamWaitMs);
         const retryable = decision ? decision.retryable : candidate.status === 429 || candidate.status >= 500;
         if (!retryable) {
           throw new DirectProviderError(detail ? `Antigravity 上游请求失败：${detail}` : 'Antigravity 上游请求失败。', {
             code: 'direct_upstream_error', status: candidate.status, details: decision || candidate.status === 429 ? redact(text) : detail,
-            retryAfterMs: candidate.status === 429 ? Math.max(retryAfterMs(candidate, 0, 0), retryInfoMs(429, text)) : undefined
+            ...rateLimit, accountRateLimit,
+            retryAfterMs: rejected ? upstreamWaitMs : undefined
           });
         }
         // Captured native HTTP failures retry the same endpoint. Do not add an
@@ -1245,12 +1281,13 @@ class DirectAntigravityProvider {
         if (nativeRetry) break;
         // Explicit legacy configuration, unobserved statuses and other models
         // retain daily -> normal failover, including transient HTTP 429.
+        if (upstreamWaitMs > 0 && baseIndex + 1 < bases.length) await waitForRetry(upstreamWaitMs, signal);
       }
       if (nativeRetry && !native.checkpoint && nativeFailures >= 9) break;
       if (retry < retryLimit()) {
         const delay = nativeRetry
           ? nativeRetryDelayMs(native.checkpoint ? retry : nativeFailures - 1, { checkpoint: native.checkpoint, minimumMs: lastFailure?.nativeMinimumMs })
-          : retryAfterMs(lastFailure?.response, retry, this.retryBaseMs);
+          : Math.max(lastFailure?.upstreamWaitMs || 0, retryAfterMs(lastFailure?.response, retry, this.retryBaseMs));
         await waitForRetry(delay, signal);
       }
     }
@@ -1260,9 +1297,10 @@ class DirectAntigravityProvider {
       const detail = lastFailure?.detail || '';
       throw new DirectProviderError(detail ? `Antigravity 上游请求失败：${detail}` : 'Antigravity 上游请求失败。', {
         code: 'direct_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || detail,
-        retryAfterMs: lastFailure?.status === 429 || isModelCapacityFailure(lastFailure?.status, lastFailure?.diagnostic)
-          ? Math.max(retryAfterMs(lastFailure.response, 0, 0), retryInfoMs(lastFailure.status, lastFailure.diagnostic))
-            || (lastFailure.status === 503 ? 60_000 : 0)
+        ...lastFailure?.rateLimit, accountRateLimit: lastFailure?.accountRateLimit,
+        retryAfterMs: lastFailure?.status === 429 ? lastFailure.upstreamWaitMs
+          : isModelCapacityFailure(lastFailure?.status, lastFailure?.diagnostic)
+            ? Math.max(retryAfterMs(lastFailure.response, 0, 0), retryInfoMs(lastFailure.status, lastFailure.diagnostic)) || 60_000
           : undefined
       });
     }
@@ -1285,12 +1323,12 @@ class DirectAntigravityProvider {
           const lines = data.split('\n');
           const values = lines.map(line => line === '[DONE]' ? null : jsonFromSseLine(line));
           if (!nativeEventBoundary && lines.every((line, i) => line === '[DONE]' || values[i])) {
-            for (const value of values) if (value) await consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response);
+            for (const value of values) if (value) await consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response, observe429);
             return;
           }
           throw new GatewayError('上游 SSE 事件不是有效 JSON。', { code: 'invalid_upstream_response', status: 502 });
         }
-        await consumeUpstreamValue(parsed, state, onDelta, onThinkingDelta, response);
+        await consumeUpstreamValue(parsed, state, onDelta, onThinkingDelta, response, observe429);
       };
       const consumeLine = async line => {
         // Captured agy does not dispatch a JSON data line until the SSE event's
@@ -1319,7 +1357,7 @@ class DirectAntigravityProvider {
         reader.releaseLock();
       }
     } else {
-      await this._parseJson(await readBody(response), state, onDelta, onThinkingDelta, response);
+      await this._parseJson(await readBody(response), state, onDelta, onThinkingDelta, response, observe429);
     }
     } catch (error) {
       signal?.throwIfAborted();
@@ -1551,10 +1589,10 @@ class DirectAntigravityProvider {
     }
   }
 
-  async _parseJson(text, state, onDelta, onThinkingDelta, response) {
+  async _parseJson(text, state, onDelta, onThinkingDelta, response, observe429) {
     let body;
     try { body = JSON.parse(text || '{}'); } catch (error) { throw new DirectProviderError('Antigravity 直连响应不是 JSON。', { code: 'direct_response_invalid', status: 502, details: redact(text), cause: error }); }
-    await consumeUpstreamValue(body, state, onDelta, onThinkingDelta, response);
+    await consumeUpstreamValue(body, state, onDelta, onThinkingDelta, response, observe429);
     return state;
   }
 }
