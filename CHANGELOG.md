@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 默认工具适配按完整声明匹配文件操作，未知工具使用原 Schema。三协议统一处理生成参数别名和文本块，校验声明冲突，Chat 转发保留串行工具约束。离线诊断按端点和请求体判断协议。工具计数改为线性扫描。
+- Match file operations by declaration and preserve unknown tools through their source schemas. Normalize generation controls and text blocks across protocols, reject conflicting declarations, and retain the serial-tool constraint on Chat. Offline diagnostics use the endpoint and body shape. Tool counting takes linear time.
 - 缺少结构化账号限流证据的生成 429 立即返回，保留安全首错和有效退避，不换入口或账号，不给账号加冷却。
 - A generation 429 without structured account throttling evidence returns the safe first error and valid backoff before endpoint or account failover, with no account cooldown.
 - Chat Completions 和 Responses 在转发前校验消息结构。保留文本指令顺序、工具 ID 和回执对应关系，无法保真转换的指令返回结构化 400。

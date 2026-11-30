@@ -244,6 +244,8 @@ curl http://127.0.0.1:9897/v1/models
 
 如果你使用 **Pi、OpenClaw、OpenCode** 或自研 Agent 框架，遇到系统提示词拒答、工具调用名/参数不兼容、思考参数报错或会话签名丢失等问题，请按 [客户端适配指南（docs/client-adaptation-guide.md）](docs/client-adaptation-guide.md) 抓包排查并按需 fork 扩展，不要盲目改写未知客户端的指令模板。
 
+匿名客户端和经 Magpie 转发的请求按实际 API 端点解析。网关按工具声明选择参数视图，并从顶层或 `generationConfig` / `generation_config` 提取输出上限、采样参数和停止序列。等价声明合并，冲突值返回 400。工具参数里的业务字段按原 Schema 保留。离线诊断支持记录中的 `path`、`url` 或显式 `--protocol`；只有普通 `messages` 的样本会显示 `protocolSource: "fallback"`。
+
 ### 模型、思考与多模态
 
 #### 动态模型目录与思考参数
@@ -631,6 +633,8 @@ codex
 | OpenAI Responses / Chat | `http://127.0.0.1:9897/v1` | `antigravity-gateway` | Pick from `/v1/models` |
 
 For third-party or custom clients (such as **Pi, OpenClaw, or OpenCode**), follow [docs/client-adaptation-guide.md](docs/client-adaptation-guide.md) to capture traffic, isolate protocol vs. framework issues, and build clean fork adapters without guessing on unknown prompt layouts.
+
+The endpoint selects the protocol for anonymous and Magpie-forwarded requests. Tool views depend on the declaration. Output limits, sampling controls and stop sequences can be supplied at the top level or inside `generationConfig` / `generation_config`. Equivalent values merge, conflicting values return 400, and tool arguments retain their own schema. Offline diagnostics accept a captured `path` or `url`, or an explicit `--protocol`. An ambiguous messages-only sample reports `protocolSource: "fallback"`.
 
 ### Models, thinking & multimodal
 

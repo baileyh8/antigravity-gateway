@@ -9,30 +9,23 @@ const { trustedModelServiceDefinition } = require('./agy-model-service-tools');
 const VERSION = 1;
 const MAX_ARGUMENT_BYTES = 4 * 1024 * 1024;
 const SUMMARY = "Brief 2-5 word noun phrase describing the specific task. Capitalize like a sentence. Some examples: 'Directory analysis', 'Web search', 'Git status check', 'Test execution', 'Code search'.";
-const VERSIONS = { claude: '2.1.322', hermes: '0.23.1', pi: '1.5.2', dsh: '0.2.2-rc.1' };
-// Full declaration fingerprints, not name-only rules. Evidence lives in
-// tests/fixtures/agent-requests-20261107. No runtime dependency on test files.
-const PROFILES = {
-  claude: {
-    // Full and compact harness descriptions were captured independently.
-    Read: ['read', 'file_path', '0d92ae8d2aa76ebf1a83ec99c0a4e71265500d1cb49383d46a5e7401557adfd7', 'bad69a47943e39e7750bf2fd714b16bd24eafae0659faa93dc72efd73d6e3f0c'],
-    Write: ['write', 'file_path', '244e38a49a4c484cdeef86675fdf19515e0a22fbd7fd34e4302efab8a469a4fc', '772c5ab16d3aef644186d87abd9c1b0778837aadac079266e99812fab8b18be7'],
-    Edit: ['edit', 'file_path', '2d3c585898eeec5ce15864a2230f2b07d5a7951ee1496039e0ecc274884dd545', '55815321a75f3c2d1bc6b4409709bf37fbc297927310821f06f836e5ae0b4dfe']
-  },
-  pi: {
-    read: ['read', 'path', 'f82441250b72f20563bc799334e4379b8aa381094a300c71dbde1ccfff127701'],
-    write: ['write', 'path', '8cde0b1ae0d91dcff471c93cee5b1fa9f931f250003b6faead97564631363b5e']
-  },
-  hermes: {
-    read_file: ['read', 'path', 'ebc892b5a7213b0ff701da2dd694ac51fdc75717b18a7ca0085d4cdb2be5b8a7'],
-    write_file: ['write', 'path', '4a253157dca5b1f0f9accc158ec3f8ac226cfc03ba91067cf9a1fd59fd50f859']
-  },
-  dsh: {
-    read: ['read', 'file_path', 'da2b0daec987c583fd81fdce3fe929b5c8bff27e76e34de7d18790c4ff90e92d'],
-    write: ['write', 'file_path', '63b01617d79ae5bcccd2c54c090823be793cfec2c53ebf5a1a080de4a44127f6'],
-    edit: ['edit', 'file_path', 'ba3a448f27d8c5bd30308e2b0c84ca6eafac57b77f1eb0364b6b4a82c7b16b9a']
-  }
-};
+// Keys identify complete source declarations (including execution constraints).
+// Fixtures: tests/fixtures/agent-requests-20261107, and the compact Read/Write/Edit variants.
+const FILE_TOOL_CONTRACTS = new Map([
+  ['0d92ae8d2aa76ebf1a83ec99c0a4e71265500d1cb49383d46a5e7401557adfd7', { operation: 'read', pathField: 'file_path' }],
+  ['bad69a47943e39e7750bf2fd714b16bd24eafae0659faa93dc72efd73d6e3f0c', { operation: 'read', pathField: 'file_path' }],
+  ['244e38a49a4c484cdeef86675fdf19515e0a22fbd7fd34e4302efab8a469a4fc', { operation: 'write', pathField: 'file_path' }],
+  ['772c5ab16d3aef644186d87abd9c1b0778837aadac079266e99812fab8b18be7', { operation: 'write', pathField: 'file_path' }],
+  ['2d3c585898eeec5ce15864a2230f2b07d5a7951ee1496039e0ecc274884dd545', { operation: 'edit', pathField: 'file_path' }],
+  ['55815321a75f3c2d1bc6b4409709bf37fbc297927310821f06f836e5ae0b4dfe', { operation: 'edit', pathField: 'file_path' }],
+  ['f82441250b72f20563bc799334e4379b8aa381094a300c71dbde1ccfff127701', { operation: 'read', pathField: 'path' }],
+  ['8cde0b1ae0d91dcff471c93cee5b1fa9f931f250003b6faead97564631363b5e', { operation: 'write', pathField: 'path' }],
+  ['ebc892b5a7213b0ff701da2dd694ac51fdc75717b18a7ca0085d4cdb2be5b8a7', { operation: 'read', pathField: 'path' }],
+  ['4a253157dca5b1f0f9accc158ec3f8ac226cfc03ba91067cf9a1fd59fd50f859', { operation: 'write', pathField: 'path' }],
+  ['da2b0daec987c583fd81fdce3fe929b5c8bff27e76e34de7d18790c4ff90e92d', { operation: 'read', pathField: 'file_path' }],
+  ['63b01617d79ae5bcccd2c54c090823be793cfec2c53ebf5a1a080de4a44127f6', { operation: 'write', pathField: 'file_path' }],
+  ['ba3a448f27d8c5bd30308e2b0c84ca6eafac57b77f1eb0364b6b4a82c7b16b9a', { operation: 'edit', pathField: 'file_path' }]
+]);
 
 const APPLY_PATCH_GRAMMAR = 'start: begin_patch hunk+ end_patch\nbegin_patch: "*** Begin Patch" LF\nend_patch: "*** End Patch" LF?\n\nhunk: add_hunk | delete_hunk | update_hunk\nadd_hunk: "*** Add File: " filename LF add_line+\ndelete_hunk: "*** Delete File: " filename LF\nupdate_hunk: "*** Update File: " filename LF change_move? change?\n\nfilename: /(.+)/\nadd_line: "+" /(.*)/ LF -> line\n\nchange_move: "*** Move to: " filename LF\nchange: (change_context | change_line)+ eof_line?\nchange_context: ("@@" | "@@ " /(.+)/) LF\nchange_line: ("+" | "-" | " ") /(.*)/ LF\neof_line: "*** End of File" LF\n\n%import common.LF\n';
 
@@ -204,19 +197,6 @@ function customValidator(tool, options) {
   fail('此自定义工具 grammar 尚无已验证的本地校验器。', { code: 'unsupported_tool_grammar', status: 400, details: { name: tool.name, syntax: format.syntax || null } });
 }
 
-function recognizedRule(tool, normalized, options) {
-  const profile = options.clientIdentity;
-  const version = profile?.client === 'claude' && profile.templateVersion === '2.1.330'
-    && profile.evidence?.includes('claude-desktop-330-system-template')
-    && profile.toolTemplateVersion === '2.1.322' ? profile.toolTemplateVersion : profile?.templateVersion;
-  if (options.checkpoint || normalized.autoMode || !profile || !own(VERSIONS, profile.client)
-    || VERSIONS[profile.client] !== version) return null;
-  if (options.clientVersion && options.clientVersion !== version && options.clientVersion !== profile.templateVersion) return null;
-  const rules = own(PROFILES, profile.client) ? PROFILES[profile.client] : null;
-  const rule = rules && own(rules, tool.name) ? rules[tool.name] : null;
-  return rule && rule.slice(2).includes(fingerprint(tool)) ? { operation: rule[0], pathField: rule[1], client: profile.client } : null;
-}
-
 const TEXT_EXTENSIONS = new Set(['.txt', '.md', '.mdx', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.json', '.jsonl', '.yaml', '.yml', '.toml', '.xml', '.html', '.css', '.scss', '.py', '.go', '.rs', '.c', '.h', '.cpp', '.hpp', '.java', '.kt', '.sh', '.bash', '.zsh', '.sql', '.csv', '.log', '.ini', '.conf', '.env', '.svg']);
 const absolutePath = value => typeof value === 'string' && value.startsWith('/') && !value.includes('\0');
 const textPath = value => absolutePath(value) && (TEXT_EXTENSIONS.has(path.posix.extname(value).toLowerCase()) || /^(?:README|LICENSE|Dockerfile|Makefile|\.gitignore|\.env)$/i.test(path.posix.basename(value)));
@@ -322,11 +302,13 @@ function* prepareAntigravityToolsSteps(normalized, options = {}) {
     }
     return fail('无法为工具分配无冲突名称。', { code: 'tool_name_collision', status: 400 });
   }
-  const rules = new Map(), nativeCounts = new Map();
+  const contractsByName = new Map(), nativeCounts = new Map();
   for (const tool of tools) {
     const source = sources.get(tool.name); if (!source) fail('缺少工具原始契约。', { code: 'missing_tool_contract', status: 400 });
-    const rule = recognizedRule(source, normalized, options);
-    if (rule) { rules.set(tool.name, rule); nativeCounts.set(rule.operation, (nativeCounts.get(rule.operation) || 0) + 1); }
+    const key = fingerprint(source);
+    const rule = !options.checkpoint && !normalized.autoMode ? FILE_TOOL_CONTRACTS.get(key) : undefined;
+    contractsByName.set(tool.name, { key, rule });
+    if (rule) nativeCounts.set(rule.operation, (nativeCounts.get(rule.operation) || 0) + 1);
   }
 
   for (const tool of tools) {
@@ -342,7 +324,8 @@ function* prepareAntigravityToolsSteps(normalized, options = {}) {
       : (yield compiler(source.schema));
     const checkCustom = customValidator(source, options);
     const executionOwner = modelService ? 'Gateway model-service tool' : 'Client-executed tool';
-    const contract = { source, validator, checkCustom, views: [], rule: rules.get(tool.name) };
+    const { key, rule } = contractsByName.get(tool.name);
+    const contract = { source, validator, checkCustom, views: [], rule };
     const projected = !modelService && object(source.schema) && source.schema.type === 'object' && !own(source.schema.properties || {}, 'toolSummary') ? projectSimple(source.schema) : null;
     const needsJSON = !modelService && (!projected || !projected.complete);
     const jsonName = needsJSON ? allocate(tool.name, 'json') : null;
@@ -388,11 +371,11 @@ function* prepareAntigravityToolsSteps(normalized, options = {}) {
       yield* register({ name: oldAlias, kind: 'function', description: 'Previously issued client tool compatibility view. Preserve the original client contract.', schema, nativeSchema: projectSimple(schema).wire }, 'mcp-legacy');
     }
     clients.set(tool.name, contract);
-    records.push({ clientName: tool.name, clientKind: source.kind, fingerprint: fingerprint(source), clientSchema: clone(source.schema),
+    records.push({ clientName: tool.name, clientKind: source.kind, fingerprint: key, clientSchema: clone(source.schema),
       ...(source.clientName != null ? { clientWireName: source.clientName } : {}),
       ...(source.namespace != null ? { clientNamespace: source.namespace } : {}),
       ...(source.format ? { clientFormat: clone(source.format) } : {}), compatibilityName: contract.fullName,
-      profile: contract.rule ? { client: contract.rule.client, templateVersion: VERSIONS[contract.rule.client] } : null,
+      fileOperation: rule?.operation ?? null,
       views: contract.views.map(view => ({ name: view.declaration.name, mode: view.mode })),
       ...(contract.rule && nativeCounts.get(contract.rule.operation) > 1 ? { nativeOmitted: 'ambiguous-native-name' } : {}) });
   }

@@ -33,6 +33,7 @@ test('其他角色的相同文本保持原有语义', () => {
   assert(withNotice(token + '\n\n' + usd, 'developer').system.includes(usd));
   const n = withNotice(token + '\n\n' + usd, 'user'); assert.equal(n.messages.at(-1).text, token + '\n\n' + usd);
 });
-test('混有非文本块不能被识别成纯运行时通知', () => {
-  const n = withNotice([{ type: 'text', text: token + '\n\n' + usd }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'synthetic' } }]); assert(n.system.includes(usd));
+test('系统通知中混有图片时返回 400，避免静默丢弃图片', () => {
+  const content = [{ type: 'text', text: token + '\n\n' + usd }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'synthetic' } }];
+  assert.throws(() => withNotice(content), { code: 'unsupported_instruction_content', status: 400 });
 });

@@ -329,7 +329,17 @@ function* buildDirectRequestSteps(normalized, model, projectId, sessionId, repai
   native.clientIdentity = identity.metadata.profile;
   native.toolAdapter = yield prepareTools(identity.normalized, { ...native, sourceTools, clientIdentity: identity.metadata.profile });
   const log = requestContext();
-  if (log) { log.toolCount = sourceTools.filter(t => !t.internal).length; log.mappedCount = native.toolAdapter.records.filter(r => !sourceTools.find(t => t.name === r.clientName)?.internal).length; }
+  if (log) {
+    const internal = sourceTools.filter(tool => tool.internal);
+    log.toolCount = sourceTools.length - internal.length;
+    log.mappedCount = native.toolAdapter.records.length;
+    if (internal.length) {
+      const internalNames = new Set(internal.map(tool => tool.name));
+      for (const record of native.toolAdapter.records) {
+        if (internalNames.has(record.clientName)) log.mappedCount--;
+      }
+    }
+  }
   normalized = native.toolAdapter.normalized;
   const structured = yield prepareStructured(normalized, native);
   normalized = structured.normalized;

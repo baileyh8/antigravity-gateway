@@ -15,7 +15,7 @@
 | 请求被网关直接返回 `400`：`unsupported_input_item`、`unsupported_content_block`、`unsupported_tool_grammar` | 客户端发了网关尚未认识的协议块类型，或带了新的 `custom` 工具语法（`format.type === 'grammar'`） | `src/protocol.js`、`src/antigravity-tool-contract.js`（`customValidator`） |
 | 上游反复拒绝（`400` / 异常 `429`），或模型无视客户端的 System Prompt / 权限约束 | 客户端的系统提示词夹带强厂商身份声明，或单槽 `systemInstruction` 与网关工具契约混排导致上游冲突 | `src/client-identity.js`、`src/client-instruction-profile.js`、`src/client-instruction-envelope.js`（可先试 `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE=gemini4` 或 `all`，并用 `antigravity-gateway --diagnose-request <file>` 离线检查） |
 | 多轮对话频繁掉 `thoughtSignature`、同会话被拆到不同账号，或标题/压缩请求冲乱主会话 | 客户端使用自定义 Session / Thread 请求头，或把无工具辅助请求与主会话混在同一个 Session ID 下 | `src/session-manager.js`（`explicitClientId`、`explicitSessionId`、`auxiliaryScope`） |
-| 常规工具能调通，但希望把文件读/写/编辑工具额外映射为官方 `read_file` / `write_file` / `edit_file` 子集视图 | 客户端文件工具未注册到已验证工具指纹表 | `src/antigravity-tool-contract.js`（`VERSIONS`、`PROFILES`） |
+| 常规工具能调通，希望给文件读写或编辑增加参数子集视图 | 文件工具尚未登记可逆的参数映射 | `src/antigravity-tool-contract.js` 中的 `FILE_TOOL_CONTRACTS` |
 | 请求返回 `502 empty_upstream_response` 或小 `max_tokens` 输出截断 | 上游静默返回 0-token 空流，或思考模型配额过小 | 先看请求日志 `conversion` 脱敏字段定位模型与参数，再决定是否调整客户端配置 |
 
 如果只是普通工具（Shell、搜索、HTTP、MCP 工具等）偶发参数格式问题，先确认客户端发出的工具 JSON Schema 是否合法；大多数客户端不需要写专属工具映射代码。
@@ -187,8 +187,8 @@ for (const tool of normalized.tools) {
 '
 ```
 
-2. 在 `src/antigravity-tool-contract.js` 的 `VERSIONS` 与 `PROFILES` 中登记客户端版本、字段名（`file_path` 或 `path`）与指纹哈希。
-3. 确认 `recognizedRule()` 的 `profile.client` 与 `profile.templateVersion` 与 `src/client-identity.js` 返回值一致。
+2. 在 `FILE_TOOL_CONTRACTS` 中为完整声明摘要登记操作和路径字段（`file_path` 或 `path`）。同一声明经中继转发或用于另一客户端时沿用此映射。
+3. 用匿名请求验证工具参数、调用 ID、签名及回执的往返。再改一项执行约束，验证工具仍能通过完整 Schema 调用。两个声明争用同一个文件操作名时，分别使用各自的 MCP 名称。
 
 ---
 

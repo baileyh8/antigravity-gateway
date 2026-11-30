@@ -463,6 +463,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
       const call = parts.find(part => part.functionCall);
       const receipt = parts.find(part => part.functionResponse);
       assert.equal(call.functionCall.id, 'call-structure');
+      assert.equal(call.thoughtSignature, 'fixture-call-signature');
       assert.equal(receipt.functionResponse.id, 'call-structure');
       assert.match(JSON.stringify(receipt.functionResponse), /fixture receipt/);
     };
@@ -503,6 +504,37 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.ok(!systemText(responseWire).includes(instructions));
     assertReceipt(responseWire);
 
+    const systemParts = [{ type: 'text', text: system.content, cache_control: { type: 'ephemeral' } }];
+    const anthropic = { model, system: systemParts, messages: [developer, user],
+      tools: [{ name: tool.name, description: tool.description, input_schema: tool.parameters }] };
+    const firstMessage = await post(anthropic, { route: 'messages', label: 'fixture-unknown' });
+    assert.equal(firstMessage.response.status, 200, firstMessage.text);
+    const content = JSON.parse(firstMessage.text).content;
+    assert.equal(content.find(part => part.type === 'tool_use').name, tool.name);
+    const continued = await post({ ...anthropic, messages: [...anthropic.messages,
+      { role: 'assistant', content }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call-structure', content: 'fixture receipt' }] }] },
+    { route: 'messages', label: 'fixture-unknown' });
+    assert.equal(continued.response.status, 200, continued.text);
+    assert.match(continued.text, /fixture success/);
+    assertInstructions(fixtureRequests().at(-1));
+    assertReceipt(fixtureRequests().at(-1));
+
+    const unknown = {
+      model, messages: [system, { role: 'user', content: [{ type: 'text', content: 'FIRST_SEGMENT' }, { type: 'text', text: 'SECOND_SEGMENT' }] }],
+      tools: [{ type: 'function', ...tool }], generationConfig: { maxOutputTokens: '2048', temperature: 0,
+        topP: 0.75, top_k: 4, stopSequences: ['FIXTURE_STOP'], relay_note: 'OMIT_FIXTURE_METADATA' },
+      client_info: { build: 'OMIT_FIXTURE_METADATA' }
+    };
+    const unknownResponse = await post(unknown, { route, label: 'fixture-unknown' });
+    assert.equal(unknownResponse.response.status, 200, unknownResponse.text);
+    const unknownWire = fixtureRequests().at(-1);
+    for (const [key, value] of Object.entries({ maxOutputTokens: 2048, temperature: 0, topP: 0.75, topK: 4, stopSequences: ['FIXTURE_STOP'] })) {
+      assert.deepEqual(unknownWire.generationConfig[key], value);
+    }
+    const wireText = JSON.stringify(unknownWire.contents);
+    assert.match(wireText, /FIRST_SEGMENT.*SECOND_SEGMENT/);
+    assert.doesNotMatch(JSON.stringify(unknownWire), /OMIT_FIXTURE_METADATA/);
+
     const { normalizeChat, normalizeResponses } = require('../src/protocol');
     const expected = [system, developer].map(({ role, content }) => ({ role, text: content }));
     assert.deepEqual(normalizeChat(chat).instructionMessages, expected);
@@ -513,6 +545,14 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     const model = models.structure;
     const start = allCalls.length;
     for (const [route, payload, code] of [
+      ['messages', { system: [{ type: 'tool_use', id: 'fixture', name: 'test', input: {} }] }, 'unsupported_instruction_content'],
+      ['messages', { messages: [{ role: 'developer', content: [{ type: 'image', source: {} }] }] }, 'unsupported_instruction_content'],
+      ['messages', { messages: [{ role: 'future', content: 'test' }] }, 'invalid_message_role'],
+      ['messages', { messages: [{ role: 'user', content: [{ type: 'tool_result', content: 'test' }] }] }, 'invalid_tool_result'],
+      ['messages', { messages: [{ role: 'user', content: [{ type: 'tool_use', name: 'test', id: 'id', input: {} }] }] }, 'invalid_tool_calls'],
+      ['responses', { input: 'fixture', tools: {} }, 'invalid_tool_declaration'],
+      ['chat/completions', { messages: [{ role: 'user', content: 'fixture' }], tools: [{ name: 'a', function: { name: 'b' } }] }, 'invalid_tool_declaration'],
+      ['chat/completions', { messages: [{ role: 'user', content: 'fixture' }], temperature: 0, generationConfig: { temperature: 1 } }, 'invalid_generation_config'],
       ['chat/completions', { messages: {} }, 'invalid_request_error'],
       ['chat/completions', { messages: [{ role: 'unknown', content: 'fixture' }] }, 'invalid_message_role'],
       ['chat/completions', { messages: [{ role: 'system', content: [{ type: 'image_url', image_url: 'https://example.invalid/image' }] }] }, 'unsupported_instruction_content'],

@@ -36,7 +36,7 @@ function roundtrip(adapter, name, args, extras = {}) {
 }
 
 for (const agent of agentNames) {
-  test(`${agent}: 实抓工具声明识别版本，采用官方参数子集而保留完整兼容声明`, () => {
+  test(`${agent}: 相同声明在无客户端标识及任意版本下有相同的参数视图`, () => {
     const { adapter, source, cleaned } = current(agent);
     const expected = ['read_file', 'write_file', ...(['claude', 'dsh'].includes(agent) ? ['edit_file'] : [])].sort();
     assert.deepEqual(adapter.normalized.tools.filter(tool => !tool.name.startsWith('mcp_')).map(tool => tool.name).sort(), expected);
@@ -53,11 +53,30 @@ for (const agent of agentNames) {
     assert.equal(adapter.normalized.system, cleaned.normalized.system);
     assert.deepEqual(adapter.normalized.messages, cleaned.normalized.messages);
     assert.deepEqual(source, captured(agent), '原始对象不得被适配器修改');
-    const unknown = current(agent, 'first', false, { clientVersion: '999.0.0' }).adapter;
-    assert.ok(unknown.normalized.tools.every(tool => tool.name.startsWith('mcp_')));
-    assert.equal(unknown.records.length, source.tools.length);
+    for (const clientIdentity of [undefined, { client: 'other', templateVersion: '999' }]) {
+      const unknown = prepareAntigravityTools(cleaned.normalized, { sourceTools: source.tools, clientIdentity, clientVersion: '999' });
+      assert.deepEqual(unknown.declarations, adapter.declarations);
+      const read = unknown.records.find(record => record.fileOperation === 'read').clientName;
+      const field = ['pi', 'hermes'].includes(agent) ? 'path' : 'file_path';
+      const issued = roundtrip(unknown, read, { [field]: '/fixture/note.txt', offset: 1, limit: 3 }, { thoughtSignature: 'fixture-sig' });
+      assert.equal(issued.name, 'read_file');
+      const result = { id: issued.id, name: read, content: 'fixture receipt' };
+      assert.deepEqual(unknown.toClientResult(unknown.toProviderResult(result, issued)), result);
+    }
   });
 }
+
+test('多个工具提供相同文件操作时分别保留各自的参数和回执', () => {
+  const tools = [captured('claude').tools.find(t => t.name === 'Read'), captured('hermes').tools.find(t => t.name === 'read_file')];
+  const adapter = prepareAntigravityTools({ tools });
+  assert.ok(adapter.records.every(r => r.nativeOmitted === 'ambiguous-native-name'));
+  assert.notEqual(adapter.toProviderName('Read'), adapter.toProviderName('read_file'));
+  roundtrip(adapter, 'Read', { file_path: '/fixture/note.txt', offset: 1, limit: 2 });
+  roundtrip(adapter, 'read_file', { path: '/fixture/note.txt', offset: 1, limit: 2 });
+  for (const guarded of [prepareAntigravityTools({ tools: [tools[0]], autoMode: true }), prepareAntigravityTools({ tools: [tools[0]] }, { checkpoint: true })]) {
+    assert.ok(guarded.records[0].views.every(v => v.mode.startsWith('mcp-')));
+  }
+});
 
 test('指纹使用清理前 sourceTools，描述使用清理后内容，模板更新不误套原生语义', () => {
   const { source, cleaned } = current('claude');

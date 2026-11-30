@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const { deliveryText, imageArtifact, imageArtifacts } = require('./artifacts');
 const { mediaPartFromBlock, mediaParts } = require('./multimedia');
 const { compileSchema, validateSchema, compileSchemaAsync, validateSchemaAsync } = require('./schema-contract');
@@ -103,9 +104,17 @@ function toolResultSegments(content, protocol) {
   const blocks = Array.isArray(content) ? content : [content];
   return blocks.filter(block => !mediaPartFromBlock(block, protocol)).map(block => {
     if (toolReferenceName(block)) return { ...block };
-    return { type: 'text', text: typeof block === 'string' ? block
-      : ['text', 'input_text', 'output_text'].includes(block?.type) ? String(block.text ?? '') : compactJson(block) };
+    return { type: 'text', text: receiptBlockText(block) };
   });
+}
+
+function receiptBlockText(block) {
+  if (typeof block === 'string') return block;
+  if (['text', 'input_text', 'output_text'].includes(block?.type)) {
+    const text = block.text ?? block.content;
+    if (typeof text === 'string' && (block.text == null || block.content == null || block.text === block.content)) return text;
+  }
+  return compactJson(block);
 }
 
 function toolResultContent(content, protocol) {
@@ -114,13 +123,7 @@ function toolResultContent(content, protocol) {
     return remaining.length ? compactJson(remaining) : '';
   }
   if (!Array.isArray(content)) return typeof content === 'string' ? content : compactJson(content);
-  return content.filter(block => !mediaPartFromBlock(block, protocol)).map(block => {
-    if (typeof block === 'string') return block;
-    if (['text', 'input_text', 'output_text'].includes(block?.type)) return String(block.text ?? '');
-    // Dynamic tool references and other structured receipts are real result
-    // content. Do not discard them because they are not ordinary text blocks.
-    return compactJson(block);
-  }).join('\n');
+  return content.filter(block => !mediaPartFromBlock(block, protocol)).map(receiptBlockText).join('\n');
 }
 
 const CONTENT_BLOCK_TYPES = new Set(['text', 'input_text', 'output_text', 'thinking', 'redacted_thinking',
@@ -150,7 +153,15 @@ function refusalText(block) {
   return block.refusal;
 }
 
-function internalPartsFromContent(content, protocol, { toolReceipt = false, responseReceipts } = {}) {
+function blockText(block) {
+  const value = block.text ?? block.content;
+  if (typeof value !== 'string' || (block.text != null && block.content != null && block.text !== block.content)) {
+    throw new GatewayError('文本块需要一致的字符串内容。', { code: 'invalid_content_block', status: 400 });
+  }
+  return value;
+}
+
+function internalPartsFromContent(content, protocol, { toolReceipt = false, responseReceipts, messageRole } = {}) {
   if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
   if (content == null) return [];
   if (!Array.isArray(content) && !toolReceipt) assertContentBlock(content, protocol);
@@ -179,13 +190,23 @@ function internalPartsFromContent(content, protocol, { toolReceipt = false, resp
     }
     if (block.type === 'redacted_thinking') continue;
     if (['text', 'input_text', 'output_text'].includes(block.type)) {
-      if (block.text != null && String(block.text)) parts.push({ type: 'text', text: String(block.text) });
+      // Receipt objects can carry arbitrary business data; their content is
+      // serialized separately and only references/media are read from here.
+      const text = toolReceipt ? block.text : blockText(block);
+      if (typeof text === 'string' && text) parts.push({ type: 'text', text });
     } else if (block.type === 'refusal' && protocol !== 'anthropic') {
       if (refusalText(block)) parts.push({ type: 'text', text: block.refusal });
     } else if (block.type === 'tool_use') {
+      if (messageRole && (messageRole !== 'assistant' || typeof block.id !== 'string' || !block.id.trim()
+        || typeof block.name !== 'string' || !block.name.trim() || !block.input || typeof block.input !== 'object' || Array.isArray(block.input))) {
+        throw new GatewayError('Messages 的 tool_use 需要 assistant 角色、调用 ID、名称和参数对象。', { code: 'invalid_tool_calls', status: 400 });
+      }
       parts.push(toolCallPart(block.id, block.name, block.input, readThoughtSignature(block) || pendingSignature));
       pendingSignature = '';
     } else if (block.type === 'tool_result') {
+      if (messageRole && (messageRole !== 'user' || typeof block.tool_use_id !== 'string' || !block.tool_use_id.trim())) {
+        throw new GatewayError('Messages 的 tool_result 需要 user 角色和对应的 tool_use_id。', { code: 'invalid_tool_result', status: 400 });
+      }
       recordResponseReceipt(responseReceipts, block.tool_use_id, 'function');
       const nested = internalPartsFromContent(block.content, protocol, { toolReceipt: true });
       parts.push(toolResultPart(block.tool_use_id, toolResultContent(block.content, protocol), block.name, block.is_error === true,
@@ -201,7 +222,7 @@ function internalPartsFromContent(content, protocol, { toolReceipt = false, resp
     } else if (block.text != null) {
       parts.push({ type: 'text', text: String(block.text) });
     } else if (block.content != null) {
-      parts.push(...internalPartsFromContent(block.content, protocol, { toolReceipt, responseReceipts }));
+      parts.push(...internalPartsFromContent(block.content, protocol, { toolReceipt, responseReceipts, messageRole }));
     } else if (!toolReceipt) unsupportedContent();
   }
   return parts;
@@ -221,7 +242,7 @@ function textFromContent(content, protocol) {
     assertContentBlock(block, protocol);
     if (mediaPartFromBlock(block, protocol)) continue;
     if (['text', 'input_text', 'output_text'].includes(block.type)) {
-      parts.push(String(block.text ?? block.content ?? ''));
+      parts.push(blockText(block));
     } else if (block.type === 'refusal' && protocol !== 'anthropic') {
       parts.push(refusalText(block));
     } else if (block.type === 'tool_use') {
@@ -301,8 +322,18 @@ function responseToolChoice(choice) {
   return result;
 }
 
+function consistentToolField(field, first, second) {
+  if (first !== undefined && second !== undefined && first !== second && !isDeepStrictEqual(first, second)) {
+    throw new GatewayError(`同一工具的 ${field} 声明不一致。`, { code: 'invalid_tool_declaration', status: 400 });
+  }
+  return first === undefined ? second : first;
+}
+
 function* normalizeToolsSteps(tools, protocol, compiler = compileSchema) {
-  if (!Array.isArray(tools)) return [];
+  if (tools == null) return [];
+  if (!Array.isArray(tools)) {
+    throw new GatewayError('tools 必须是工具声明数组。', { code: 'invalid_tool_declaration', status: 400 });
+  }
   const declarations = protocol === 'responses' ? tools.flatMap(tool => {
     if (tool?.type !== 'namespace') return [tool];
     if (typeof tool.name !== 'string' || !tool.name.trim() || !Array.isArray(tool.tools)) {
@@ -324,13 +355,9 @@ function* normalizeToolsSteps(tools, protocol, compiler = compileSchema) {
         code: 'unsupported_tool_type', status: 400
       });
     }
-    if (protocol === 'chat' && tool?.type === 'function') {
-      return {
-        name: tool.function?.name,
-        description: tool.function?.description || '',
-        kind: 'function',
-        schema: tool.function?.parameters ?? { type: 'object' }
-      };
+    const nested = tool?.function;
+    if (nested !== undefined && (protocol !== 'chat' || !nested || typeof nested !== 'object' || Array.isArray(nested))) {
+      throw new GatewayError('此协议的工具 function 声明无效。', { code: 'invalid_tool_declaration', status: 400 });
     }
     if (protocol === 'responses' && (typeof tool?.name !== 'string' || !tool.name.trim())) {
       throw new GatewayError('此工具没有可由客户端执行的名称或声明。', { code: 'unsupported_tool_type', status: 400 });
@@ -360,14 +387,17 @@ function* normalizeToolsSteps(tools, protocol, compiler = compileSchema) {
         }
       };
     }
-    const name = protocol === 'responses' ? responseToolKey(tool?.name, tool?.namespace) : tool?.name;
+    const declaredName = consistentToolField('name', tool?.name, nested?.name);
+    const flatSchema = consistentToolField('schema', tool?.input_schema, tool?.parameters);
+    const schema = nested ? consistentToolField('schema', flatSchema, consistentToolField('schema', nested.input_schema, nested.parameters)) : flatSchema;
+    const name = protocol === 'responses' ? responseToolKey(declaredName, tool?.namespace) : declaredName;
     return {
       name,
-      ...(name !== tool?.name ? { clientName: tool?.name } : {}),
+      ...(name !== declaredName ? { clientName: declaredName } : {}),
       ...(protocol === 'responses' && tool?.namespace != null ? { namespace: tool.namespace } : {}),
-      description: tool?.description || '',
+      description: consistentToolField('description', tool?.description, nested?.description) ?? '',
       kind: 'function',
-      schema: tool?.input_schema ?? tool?.parameters ?? { type: 'object' }
+      schema: schema ?? { type: 'object' }
     };
   });
   for (const tool of mapped) {
@@ -384,22 +414,45 @@ function* normalizeToolsSteps(tools, protocol, compiler = compileSchema) {
   return mapped;
 }
 
+const GENERATION_FIELDS = [
+  ['maxOutputTokens', ['maxOutputTokens', 'max_completion_tokens', 'max_tokens', 'max_output_tokens'], value => Number.isSafeInteger(value) && value > 0],
+  ['temperature', ['temperature'], value => value >= 0 && value <= 2],
+  ['topP', ['topP', 'top_p'], value => value >= 0 && value <= 1],
+  ['topK', ['topK', 'top_k'], value => Number.isSafeInteger(value) && value >= 0],
+  ['stopSequences', ['stopSequences', 'stop', 'stop_sequences']]
+];
+
+function invalidGeneration(field) {
+  return new GatewayError(`生成参数 ${field} 无效或多个位置的声明不一致。`, { code: 'invalid_generation_config', status: 400 });
+}
+
 function generationConfigFrom(payload) {
   const config = {};
-  const maxTokens = payload.max_completion_tokens ?? payload.max_tokens ?? payload.max_output_tokens;
-  if (Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0) config.maxOutputTokens = Number(maxTokens);
-  if (Number.isFinite(Number(payload.temperature))) config.temperature = Number(payload.temperature);
-  if (Number.isFinite(Number(payload.top_p))) config.topP = Number(payload.top_p);
-  if (Number.isFinite(Number(payload.top_k))) config.topK = Number(payload.top_k);
-  const stop = payload.stop_sequences ?? payload.stop;
-  if (stop != null) {
-    const sequences = typeof stop === 'string' && payload.stop_sequences == null ? [stop] : stop;
-    if (!Array.isArray(sequences) || sequences.some(value => typeof value !== 'string')) {
-      throw new GatewayError('停止条件必须是字符串数组；OpenAI stop 也可以是单个字符串。', {
-        code: 'invalid_generation_config', status: 400
-      });
+  const sources = [payload];
+  for (const key of ['generation_config', 'generationConfig']) {
+    const wrapper = payload[key];
+    if (wrapper == null) continue;
+    if (typeof wrapper !== 'object' || Array.isArray(wrapper)) throw invalidGeneration(key);
+    sources.push(wrapper);
+  }
+  for (const [field, aliases, valid] of GENERATION_FIELDS) {
+    for (const source of sources) {
+      for (const key of aliases) {
+        const raw = source[key];
+        if (raw == null) continue;
+        let value = raw;
+        if (valid) {
+          if (typeof raw === 'string' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(raw.trim())) value = Number(raw);
+          if (!Number.isFinite(value) || !valid(value)) throw invalidGeneration(key);
+        } else {
+          if (key === 'stop' && typeof raw === 'string') value = [raw];
+          if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) throw invalidGeneration(key);
+          value = [...value];
+        }
+        if (Object.hasOwn(config, field) && config[field] !== value && !isDeepStrictEqual(config[field], value)) throw invalidGeneration(field);
+        config[field] = value;
+      }
     }
-    config.stopSequences = [...sequences];
   }
   return Object.keys(config).length ? config : null;
 }
@@ -545,6 +598,8 @@ function* structuredSchemaFromSteps(format, compiler) {
   return schema;
 }
 
+const ANTHROPIC_MESSAGE_ROLES = new Set(['user', 'assistant', 'system', 'developer']);
+
 function* normalizeAnthropicSteps(payload, compiler = compileSchema) {
   const toolChoice = payload.tool_choice;
   if (toolChoice != null && Object.hasOwn(toolChoice, 'disable_parallel_tool_use')
@@ -553,10 +608,18 @@ function* normalizeAnthropicSteps(payload, compiler = compileSchema) {
   }
   // Keep the original source text here. Identity cleanup happens at the
   // upstream boundary using verified templates, not global string matching.
-  const systemParts = [textFromContent(payload.system, 'anthropic')];
+  const systemParts = [instructionText(payload.system)];
   const messages = [];
-  for (const message of payload.messages || []) {
-    const text = textFromContent(message.content, 'anthropic');
+  const input = payload.messages ?? [];
+  if (!Array.isArray(input)) {
+    throw new GatewayError('Messages 的 messages 必须是消息数组。', { code: 'invalid_request_error', status: 400 });
+  }
+  for (const message of input) {
+    if (!ANTHROPIC_MESSAGE_ROLES.has(message?.role)) {
+      throw new GatewayError('Messages 消息缺少受支持的 role。', { code: 'invalid_message_role', status: 400 });
+    }
+    const instruction = message.role === 'system' || message.role === 'developer';
+    const text = instruction ? instructionText(message.content) : textFromContent(message.content, 'anthropic');
     // Claude Code 2.1.285 also sends environment/date instructions as an
     // actual system-role message. Keep their instruction role; treating them
     // as user turns changes both priority and the native trajectory count.
@@ -568,11 +631,11 @@ function* normalizeAnthropicSteps(payload, compiler = compileSchema) {
       /^<total_tokens>\d+ tokens left<\/total_tokens>$/.test(part.trim())
       || /^USD budget: \$\d+(?:\.\d+)?\/\$\d+(?:\.\d+)?; \$-?\d+(?:\.\d+)? remaining$/.test(part.trim())
     ));
-    if ((message.role === 'system' || message.role === 'developer') && !runtimeNotice) systemParts.push(text);
+    if (instruction && !runtimeNotice) systemParts.push(text);
     else messages.push({
-      role: message.role || 'user',
+      role: message.role,
       text,
-      parts: internalPartsFromContent(message.content, 'anthropic')
+      parts: internalPartsFromContent(message.content, 'anthropic', { messageRole: message.role })
     });
   }
   const system = systemParts.filter(Boolean).join('\n\n');
@@ -598,7 +661,16 @@ function* normalizeAnthropicSteps(payload, compiler = compileSchema) {
 
 const CHAT_MESSAGE_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool']);
 
+function parallelToolOptions(value) {
+  if (value == null) return;
+  if (typeof value !== 'boolean') {
+    throw new GatewayError('parallel_tool_calls 必须是布尔值。', { code: 'invalid_request_error', status: 400 });
+  }
+  return { parallelToolCalls: value };
+}
+
 function* normalizeChatSteps(payload, compiler = compileSchema) {
+  const parallel = parallelToolOptions(payload.parallel_tool_calls);
   const messages = [];
   const instructionMessages = [];
   const input = payload.messages ?? [];
@@ -648,6 +720,7 @@ function* normalizeChatSteps(payload, compiler = compileSchema) {
     protocol: 'chat', model: payload.model, system: instructionMessages.map(item => item.text).join('\n'), instructionMessages, messages,
     ...(payload.max_completion_tokens != null ? { completionBudgetNeedsCatalog: true } : {}),
     tools: yield* requestToolsSteps(payload, 'chat', compiler), toolChoice: payload.tool_choice,
+    ...parallel,
     generationConfig: generationConfigFrom(payload),
     ...reasoningOptionsFrom(payload, "chat"),
     ...(payload.stream_options?.include_usage === true ? { includeUsage: true } : {}),
@@ -707,9 +780,7 @@ function pendingResponseToolCalls(previous, messages, receipts) {
 }
 
 function* normalizeResponsesSteps(payload, previousTranscript, compiler = compileSchema) {
-  if (payload.parallel_tool_calls != null && typeof payload.parallel_tool_calls !== 'boolean') {
-    throw new GatewayError('parallel_tool_calls 必须是布尔值。', { code: 'invalid_request_error', status: 400 });
-  }
+  const parallel = parallelToolOptions(payload.parallel_tool_calls);
   if (payload.instructions != null && typeof payload.instructions !== 'string') {
     throw new GatewayError('Responses instructions 必须是字符串。', { code: 'invalid_request_error', status: 400 });
   }
@@ -816,7 +887,7 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
     instructions, instructionMessages, instructionPrefixLength, messages,
     ...(previousTranscript ? { pendingToolCalls: pendingResponseToolCalls(previousTranscript, messages, responseReceipts) } : {}),
     tools, toolChoice,
-    ...(typeof payload.parallel_tool_calls === 'boolean' ? { parallelToolCalls: payload.parallel_tool_calls } : {}),
+    ...parallel,
     generationConfig: generationConfigFrom(payload),
     ...reasoningOptionsFrom(payload, "responses"),
     stream: Boolean(payload.stream), structuredSchema: yield* structuredSchemaFromSteps(payload.text?.format, compiler), autoMode: false
