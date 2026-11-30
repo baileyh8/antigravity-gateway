@@ -9,6 +9,7 @@
     "antigravity-gateway.js",
     "src/",
     "scripts/",
+    "plugins/magpie/",
     "skills/",
     "README.md",
     "LICENSE",

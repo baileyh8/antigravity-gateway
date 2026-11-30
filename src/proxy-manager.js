@@ -21,11 +21,13 @@ function id(value) {
 }
 
 class ProxyManager {
-  constructor({ configDir, fetchImpl = globalThis.fetch, agentFactory = (url) => new ProxyAgent(url) } = {}) {
+  constructor({ configDir, fetchImpl = globalThis.fetch, agentFactory = (url) => new ProxyAgent(url), requireBinding = false } = {}) {
     this.file = path.join(configDir, 'proxies.json');
     this.fetchImpl = fetchImpl;
     this.agentFactory = agentFactory;
     this.agents = new Map();
+    this.requireBinding = requireBinding;
+    this.bindingUsers = new Map();
     this.checks = new Map();
     this.active = new Map();
     try { this.state = JSON.parse(fs.readFileSync(this.file, 'utf8')); }
@@ -68,7 +70,7 @@ class ProxyManager {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid('代理配置须为 JSON 对象。');
     const proxyId = id(value.id || crypto.randomUUID());
     const old = this.state.proxies.find((p) => p.id === proxyId);
-    if (this.active.get(proxyId)) throw invalid('代理仍有请求在途，请稍后重试。', 409);
+    if (this.bindingUsers.has(proxyId) || this.active.get(proxyId)) throw invalid('代理仍有请求在途，请稍后重试。', 409);
     const proxy = { id: proxyId, name: String(value.name || old?.name || proxyId).trim().slice(0, 120), url: value.url ? endpoint(value.url) : old?.url };
     if (!proxy.url) throw invalid('请填写代理地址。');
     this.save({ ...this.state, proxies: [...this.state.proxies.filter((p) => p.id !== proxyId), proxy] });
@@ -80,7 +82,7 @@ class ProxyManager {
   remove(proxyId) {
     const proxy = this.state.proxies.find((p) => p.id === proxyId);
     if (!proxy) throw invalid('代理不存在。', 404);
-    if (Object.values(this.state.bindings).includes(proxyId) || this.active.get(proxyId)) throw invalid('代理仍被账号绑定或正在使用。', 409);
+    if (Object.values(this.state.bindings).includes(proxyId) || this.bindingUsers.has(proxyId) || this.active.get(proxyId)) throw invalid('代理仍被账号绑定或正在使用。', 409);
     this.save({ ...this.state, proxies: this.state.proxies.filter((p) => p.id !== proxyId) });
     this.checks.delete(proxyId); this.retire(proxy.url);
     return this.snapshot();
@@ -89,7 +91,7 @@ class ProxyManager {
   bind(accountId, proxyId) {
     if (typeof accountId !== 'string' || !accountId || ['__proto__', 'constructor', 'prototype'].includes(accountId)) throw invalid('账号 ID 无效。');
     const previous = this.state.bindings[accountId];
-    if (this.active.get(previous)) throw invalid('账号代理仍有请求在途，请稍后重试。', 409);
+    if (this.bindingUsers.has(previous) || this.active.get(previous)) throw invalid('账号代理仍有请求在途，请稍后重试。', 409);
     if (proxyId !== null && !this.state.proxies.some((p) => p.id === proxyId)) throw invalid('代理不存在。', 404);
     const bindings = { ...this.state.bindings };
     if (proxyId === null) delete bindings[accountId]; else bindings[accountId] = proxyId;
@@ -126,10 +128,33 @@ class ProxyManager {
     } catch (error) { release(); throw error; }
   }
 
+  boundProxy(accountId) {
+    const proxyId = this.state.bindings[accountId];
+    return proxyId ? this.state.proxies.find(proxy => proxy.id === proxyId) : undefined;
+  }
+
+  // Keep refresh, generation and streaming on the binding checked at admission.
+  holdBinding(accountId, expected) {
+    if (!expected || this.boundProxy(accountId) !== expected) throw invalid('账号出口已变更。', 503);
+    const id = expected.id;
+    this.bindingUsers.set(id, (this.bindingUsers.get(id) || 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = this.bindingUsers.get(id) - 1;
+      if (remaining) this.bindingUsers.set(id, remaining);
+      else this.bindingUsers.delete(id);
+    };
+  }
+
   accountFetch(accountId, fetchImpl = this.fetchImpl) {
     return (input, init) => {
       const proxyId = this.state.bindings[accountId];
-      if (!Object.hasOwn(this.state.bindings, accountId)) return fetchImpl(input, init);
+      if (!Object.hasOwn(this.state.bindings, accountId)) {
+        if (this.requireBinding) return Promise.reject(invalid('账号未绑定出口代理。', 503));
+        return fetchImpl(input, init);
+      }
       const proxy = this.state.proxies.find((p) => p.id === proxyId);
       if (!proxy) return Promise.reject(invalid('账号绑定代理不可用；未回落默认代理或直连。', 503));
       return this.via(proxy, input, init, fetchImpl);

@@ -45,6 +45,8 @@
 
 ## 中文
 
+Magpie 内嵌插件的开发进展、配套宿主补丁和回归入口见[调度适配说明](plugins/magpie/README.md)。
+
 ### 简介与核心能力
 
 Antigravity Gateway 是运行在本机或服务器的 Anthropic / OpenAI 兼容代理网关。Claude Code、Codex CLI、Trae、DeepSeek Harness（DSH）、Hermes 及其他兼容客户端可以通过它调用账号可用的模型。网关支持导入本地 Antigravity CLI（`agy`）登录态，也可以维护独立的托管账号池。
@@ -465,6 +467,8 @@ npm uninstall --global antigravity-gateway
 ---
 
 ## English
+
+See the [embedded Magpie adapter](plugins/magpie/README.md) for its development status, required host patch and acceptance tests.
 
 ### Overview & key capabilities
 

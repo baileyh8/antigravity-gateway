@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Magpie 插件开发版在宿主授权的候选中复用 AGY 调度。支持额度排序、20／5 轮会话轮换和每账号 5 路分流，需配套宿主选号接口。
+- The experimental Magpie adapter uses AGY admission across host-authorized logins. The opt-in host patch preserves usage attribution, quota ranking, affinity turn limits and busy-account spillover.
+
 - 修复 .52 中 Cloud Code Argon 漏用 Gemini 额度保留线的问题。调度和后台统一读取 Gemini 的 5 小时与周余额，升级时迁移有效的会话绑定。账号仍可使用上游目录保留的 Argon，启动推荐清单移除 Argon。
 - Cloud Code Argon now shares Gemini quota reserves and affinity budgets. Ignore obsolete standalone Argon balances, migrate active bindings on upgrade, and remove Argon from startup recommendations. Model availability follows discovery.
 
