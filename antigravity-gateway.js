@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-const { clientError, cooldownSeconds } = require('./src/client-error');
+const { clientError, cooldownSeconds, rateLimitFields } = require('./src/client-error');
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -62,7 +62,7 @@ const { manageService } = require('./src/service-manager');
 const { publicModels } = require('./src/model-visibility');
 const { TerminalConsole, dashboard: renderUsageSummary } = require('./src/terminal-console');
 const { UsageStore } = require('./src/usage-store');
-const { SessionManager, SessionIdentityError, credentialScope } = require('./src/session-manager');
+const { SessionManager, SessionIdentityError, credentialScope, responseScope } = require('./src/session-manager');
 const { version: GATEWAY_VERSION } = require('./package.json');
 const {
   GatewayError,
@@ -553,7 +553,7 @@ function setCors(req, res) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
   }
-  res.setHeader('Access-Control-Allow-Headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta, x-session-id, session-id, session_id, x-session-affinity, x-claude-session-id, x-claude-code-session-id, x-codex-session-id, x-deepseek-harness-session-id, x-deepseek-harness-user-id, x-deepseek-harness-compact, x-client-session-id, conversation-id, x-conversation-id, thread-id, x-codex-thread-id, x-thread-id, x-client-id, x-agent-id, x-client-name, parent-session-id, x-parent-session-id, x-affinity-id, x-routing-affinity-id, x-request-id');
+  res.setHeader('Access-Control-Allow-Headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta, x-session-id, session-id, session_id, x-session-affinity, x-claude-session-id, x-claude-code-session-id, x-codex-session-id, x-deepseek-harness-session-id, x-deepseek-harness-user-id, x-deepseek-harness-compact, x-client-session-id, conversation-id, x-conversation-id, thread-id, x-codex-thread-id, x-thread-id, x-client-id, x-agent-id, x-client-name, parent-session-id, x-parent-session-id, x-affinity-id, x-routing-affinity-id, x-request-id, x-agy-retry-id');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS');
   return true;
 }
@@ -621,6 +621,18 @@ function errorBody(error, protocol) {
   return { error: detail };
 }
 
+function rateLimitRetry(req, payload) {
+  const rawId = req.headers['x-agy-retry-id'];
+  const id = typeof rawId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(rawId)
+    ? rawId : '';
+  // Client IDs and request contents narrow a gateway-issued proof. They cannot
+  // establish ownership on their own, even when a gateway key is shared.
+  const scope = () => crypto.createHash('sha256').update(JSON.stringify([
+    keyContext.current()?.id, responseScope(req, payload), req.url.split('?')[0], payload
+  ])).digest('hex');
+  return { id, scope };
+}
+
 function mapAgyError(error) {
   if (isConversionError(error) || error instanceof AdmissionError || error instanceof GatewayError || error instanceof AgyError || error instanceof DirectProviderError
     || error instanceof MultimediaError || error instanceof ProviderRouterError
@@ -680,7 +692,7 @@ async function argonVideoFallbackModel() {
   return fallback;
 }
 
-async function runTurn(normalized, model, signal, { sessionId, routingKey, requestId, clientId, clientLabel, auxiliaryScope, nativeCompaction, nativeClientProfile, onDelta, onThinkingDelta, onAdmitted, onUpstreamAccepted, reuseConversation = false, mediaScope = '', publicBaseUrl = '' } = {}) {
+async function runTurn(normalized, model, signal, { sessionId, routingKey, requestId, clientId, clientLabel, auxiliaryScope, nativeCompaction, nativeClientProfile, onDelta, onThinkingDelta, onAdmitted, onUpstreamAccepted, rateLimitRetry, reuseConversation = false, mediaScope = '', publicBaseUrl = '' } = {}) {
   const releaseRequest = usesDirectTransport() ? () => {} : await requestSlots.acquire(signal);
   let releaseMedia;
   try {
@@ -733,7 +745,7 @@ async function runTurn(normalized, model, signal, { sessionId, routingKey, reque
         signal, sessionId, routingKey, requestId, clientId, clientLabel, onDelta: trackedOnDelta, onAccountSelected, onUpstreamAccepted, reuseConversation, ...taskScope,
         ...(providerType === 'cloudcode' && nativeCompaction ? { nativeCompaction } : {}),
         ...(nativeClientProfile ? { nativeClientProfile } : {}),
-        onThinkingDelta: trackedOnThinkingDelta
+        onThinkingDelta: trackedOnThinkingDelta, rateLimitRetry
       });
       const initialUsage = raw.usage;
       const internalCalls = prepared.imageToolInjected
@@ -1117,7 +1129,7 @@ async function handleChat(payload, req, res, signal) {
   const onAdmitted = () => { if (normalized.stream && !stopHeartbeat) stopHeartbeat = beginSse(res); };
   const liveEmitter = textStreamingAllowed(normalized, { direct: usesDirectTransport() }) ? createChatTextEmitter(res, normalized.model || model, { includeUsage: normalized.includeUsage }) : null;
   let result;
-  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onAdmitted, onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
+  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), rateLimitRetry: rateLimitRetry(req, payload), onAdmitted, onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
   SESSION_MANAGER.bindToolCalls(identity, result.toolCalls);
   const body = chatResponse(normalized.model || model, result);
   if (liveEmitter) liveEmitter.finish(body);
@@ -1157,7 +1169,7 @@ async function handleResponses(payload, req, res, signal) {
   const waitForUpstream = usesDirectTransport() && req.headers['x-agy-defer-stream-start'] !== '0';
   try {
     result = await runTurnWithModelDiagnostic(normalized, model, signal, {
-      ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req),
+      ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), rateLimitRetry: rateLimitRetry(req, payload),
       onAdmitted: waitForUpstream ? undefined : onAdmitted,
       onUpstreamAccepted: waitForUpstream ? onAdmitted : undefined,
       onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined
@@ -1386,9 +1398,13 @@ async function requestHandler(req, res) {
       }
       return;
     }
-    if (logContext) logContext.status = error.status || 500;
-    const diagnostic = process.env.ANTIGRAVITY_GATEWAY_DEBUG === '1' && error.details ? ` (${error.details})` : '';
-    gatewayError(`[Antigravity Gateway Error] ${error.message}${diagnostic}`);
+    if (logContext) {
+      logContext.status = error.status || 500;
+      if (error.status === 429) logContext.rateLimit = rateLimitFields(error);
+    }
+    const diagnostic = !error.upstream429 && process.env.ANTIGRAVITY_GATEWAY_DEBUG === '1' && error.details ? ` (${error.details})` : '';
+    const message = error.upstream429 ? clientError(error).message : error.message;
+    gatewayError(`[Antigravity Gateway Error] ${message}${diagnostic}`);
     if (!res.headersSent) {
       const retryAfter = cooldownSeconds(error);
       if (retryAfter) res.setHeader('Retry-After', String(retryAfter));
@@ -1429,7 +1445,8 @@ function createServer({ directoryGuard = null } = {}) {
     if (requiresApiAuth) {
       const auth = KEY_STORE.authenticate(req);
       if (auth.error) {
-        sendJson(res, auth.error.status || 401, { error: { type: auth.error.code || 'authentication_error', message: auth.error.message || 'API key 无效。' } });
+        sendJson(res, auth.error.status || 401, { error: { type: auth.error.code || 'authentication_error',
+          message: auth.error.message || 'API key 无效。', ...rateLimitFields(auth.error) } });
         return;
       }
       context = auth.context;

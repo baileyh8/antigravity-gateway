@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Chat SSE 和 Responses 保留当次及同账号、同模型首个上游 429 的脱敏证据。错误来源、上游 `Retry-After` 和本地剩余冷却各有独立字段。相同请求可回传网关签发的 `retry_id`，在原冷却仍适用时取得首因。
+- Preserve safe evidence for the current and first upstream 429 on the same account and model in Chat SSE and Responses. The source, upstream `Retry-After`, and local cooldown each have their own field. Clients can replay a gateway-issued `retry_id` on the same request while its original cooldown still applies.
+
 ## 1.7.1-bailey.51 - 2026-11-27
 
 - 管理后台统一显示完整账号邮箱，覆盖账号卡片、仪表盘、编辑与删除确认、授权完成提示、用量、请求/诊断日志及 CSV 导出；搜索可匹配完整邮箱。管理 API 增加 `email` 字段，保留旧 `emailMasked` 字段兼容既有调用方，运行诊断文件仍使用脱敏标识。

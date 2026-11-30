@@ -61,7 +61,7 @@ test('429s expose the earliest usable account cooldown without promising a retry
   const second = pool.entries.get(accounts[1].id);
   await assert.rejects(pool.send({}, 'gemini-test'), {code: 'direct_upstream_error', retryAfterMs: 60_000});
   first.cooldownUntil = NOW + 90_000;
-  second.modelCooldowns.set('gemini-test', NOW + 20_000);
+  second.modelCooldowns.set('gemini-test', { until: NOW + 20_000 });
   await assert.rejects(pool.send({}, 'gemini-test'), {code: 'account_pool_unavailable', retryAfterMs: 20_000});
   second.account.enabled = false;
   await assert.rejects(pool.send({}, 'gemini-test'), {code: 'account_pool_unavailable', retryAfterMs: 90_000});

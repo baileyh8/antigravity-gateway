@@ -38,5 +38,6 @@ test('captured capacity response is model-scoped, not account or quota depletion
     type: 'overloaded_error', code: 'model_capacity_exhausted', message: capturedCapacity.error.message,
     gateway_code: 'direct_upstream_error', upstream_status: 'UNAVAILABLE', upstream_reason: 'MODEL_CAPACITY_EXHAUSTED'
   });
-  assert.equal(clientError({ status: 429, code: 'direct_upstream_error', details: generic.diagnostic }).code, 'resource_exhausted');
+  assert.equal(clientError({ status: 429, code: 'direct_upstream_error',
+    upstream429: { httpStatus: 429, rpcStatus: 'RESOURCE_EXHAUSTED', details: [] } }).code, 'resource_exhausted');
 });

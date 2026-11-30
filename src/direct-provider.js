@@ -31,7 +31,7 @@ const { cleanToolSchema } = require('./legacy-tool-schema');
 const { CAPTURED_MODEL, nativeRetryDecision, nativeRetryDelayMs, retryInfoMs } = require('./agy-retry-policy');
 const { GatewayError, upstreamTermination, validateToolChoice, readThoughtSignature, toolNarrationInstruction } = require('./protocol');
 const { isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure } = require('./agy-upstream-error');
-const { requestContext, recordUpstream429, recordUpstreamFailure, recordConversionSummary } = require('./request-log');
+const { requestContext, observeUpstream429, recordUpstreamFailure, recordConversionSummary } = require('./request-log');
 const { hasToolResultHistory } = require('./tool-history');
 
 const DEFAULT_BASE_URL = 'https://cloudcode-pa.googleapis.com';
@@ -55,7 +55,7 @@ const NATIVE_HTTP_ERROR_STATUSES = new Set([400, 429, 500, 502, 503, 504]);
 const NATIVE_CHECKPOINT_RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 class DirectProviderError extends Error {
-  constructor(message, { code = 'direct_provider_error', status = 502, details, cause, retryAfterMs } = {}) {
+  constructor(message, { code = 'direct_provider_error', status = 502, details, cause, retryAfterMs, upstream429, firstUpstream429 } = {}) {
     const contextExceeded = code === 'direct_upstream_error'
       && /context_(?:length|window)_exceeded|input token count exceeds the maximum|maximum context length is \d+ tokens|prompt is too long/i
         .test(`${message} ${details || ''}`);
@@ -65,6 +65,10 @@ class DirectProviderError extends Error {
     this.status = contextExceeded ? 400 : status;
     this.details = details;
     if (retryAfterMs > 0) this.retryAfterMs = retryAfterMs;
+    if (upstream429) {
+      this.upstream429 = upstream429;
+      this.firstUpstream429 = firstUpstream429;
+    }
   }
 }
 
@@ -453,20 +457,19 @@ function imageFromResponse(value, requestedModel = IMAGE_MODEL) {
   };
 }
 
-async function consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response) {
+async function consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response, observe429) {
   if (!value || typeof value !== 'object') return;
   const rpcError = value.error || value.response?.error;
-  if (rpcError && (rpcError.status === 'RESOURCE_EXHAUSTED' || rpcError.code === 429 || rpcError.code === 8)) {
-    recordUpstream429(response, value);
-  }
   if (rpcError) {
     const details = redact(compact({ error: rpcError }));
     const rpcStatuses = { RESOURCE_EXHAUSTED: 429, UNAVAILABLE: 503, UNAUTHENTICATED: 401, PERMISSION_DENIED: 403, INVALID_ARGUMENT: 400 };
     const numeric = Number(rpcError.code);
     const status = rpcStatuses[rpcError.status] || (numeric >= 400 && numeric <= 599 ? numeric : 502);
+    const rateLimit = status === 429 || rpcError.code === 429 || rpcError.code === 8
+      ? observe429?.(response, value) : undefined;
     recordUpstreamFailure(response || { status: 200 }, details);
     throw new DirectProviderError('Antigravity 直连上游返回错误。', {
-      code: 'direct_upstream_error', status, details,
+      code: 'direct_upstream_error', status, details, ...rateLimit,
       retryAfterMs: Math.max(retryInfoMs(status, details), response ? retryAfterMs(response, 0, 0) : 0)
     });
   }
@@ -930,6 +933,8 @@ class DirectAntigravityProvider {
     }
     if (model !== CAPTURED_IMAGE_MODEL && !this.modelsDiscoveredAt) await this.listModels(signal);
     assertImageModel(model, this.imageModelCatalog());
+    const log = requestContext();
+    const observe429 = observeUpstream429(this, model);
     let token = await this.access(signal);
     let project = await this.project(signal, token);
     const requestBody = {
@@ -958,6 +963,7 @@ class DirectAntigravityProvider {
       }
       onUpstreamAttempt?.({ phase: 'start', base, model });
       try {
+        if (log) log.upstreamGenerationAttempts = (log.upstreamGenerationAttempts || 0) + 1;
         const response = await this.fetchImpl(`${base}${GENERATE_PATH}`, {
           method: 'POST', signal,
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
@@ -980,7 +986,9 @@ class DirectAntigravityProvider {
           lastFailure = { error };
           continue;
         }
-        const text = await readBody(response);
+        let text, rateLimit;
+        try { text = await readBody(response); }
+        finally { if (response.status === 429) rateLimit = observe429(response, text); }
         if (response.ok) {
           let body;
           try { body = JSON.parse(text || '{}'); }
@@ -990,7 +998,7 @@ class DirectAntigravityProvider {
           return image;
         }
         const detail = upstreamErrorMessage(text);
-        lastFailure = { response, status: response.status, detail, diagnostic: redact(text) };
+        lastFailure = { response, status: response.status, detail, diagnostic: redact(text), rateLimit };
         // A confirmed account/model quota reset cannot recover by changing
         // hosts. Hand the original 429 to the pool before a later transport
         // failure can replace it and lose the model-specific reset time.
@@ -1013,7 +1021,7 @@ class DirectAntigravityProvider {
         }
         if (hardQuota) {
           throw new DirectProviderError(detail ? `Antigravity 上游生图失败：${detail}` : 'Antigravity 上游生图失败。', {
-            code: 'direct_image_upstream_error', status: 429, details: lastFailure.diagnostic
+            code: 'direct_image_upstream_error', status: 429, details: lastFailure.diagnostic, ...rateLimit
           });
         }
         if (response.status !== 429 && response.status < 500) {
@@ -1026,7 +1034,8 @@ class DirectAntigravityProvider {
     }
     if (lastFailure?.error) throw lastFailure.error;
     throw new DirectProviderError(lastFailure?.detail ? `Antigravity 上游生图失败：${lastFailure.detail}` : 'Antigravity 上游生图失败。', {
-      code: 'direct_image_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || lastFailure?.detail
+      code: 'direct_image_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || lastFailure?.detail,
+      ...lastFailure?.rateLimit
     });
   }
 
@@ -1046,7 +1055,7 @@ class DirectAntigravityProvider {
     const owner = this.sessionOwner(auth);
     const scope = auxiliaryScope === 'compaction' ? '' : auxiliaryScope;
     return this.sessionStore.transact(owner, sessionId ? `${sessionId}\0${scope}` : '', signal,
-      (state, checkpoint) => this.sendInSession(normalized, model, options, state, checkpoint));
+      (state, checkpoint) => this.sendInSession(normalized, model, options, state, checkpoint, owner));
   }
 
   async ensureCompletionBudgetCatalog(normalized, model) {
@@ -1062,7 +1071,11 @@ class DirectAntigravityProvider {
     await this.completionBudgetCatalog;
   }
 
-  async sendInSession(normalized, model, { signal, sessionId, auxiliaryScope = '', nativeCompaction = '', nativeClientProfile = '', repairInstruction = '', onDelta, onThinkingDelta, onUpstreamAttempt, onUpstreamAccepted, clientProjection } = {}, nativeState, checkpoint) {
+  async sendInSession(normalized, model, { signal, sessionId, auxiliaryScope = '', nativeCompaction = '', nativeClientProfile = '', repairInstruction = '', onDelta, onThinkingDelta, onUpstreamAttempt, onUpstreamAccepted, clientProjection } = {}, nativeState, checkpoint, owner) {
+    // Managed providers are account instances; the owner also distinguishes
+    // credential changes on the shared local fallback provider.
+    const log = requestContext();
+    const observe429 = observeUpstream429(this, model, owner);
     await this.ensureCompletionBudgetCatalog(normalized, model);
     let token = await this.access(signal);
     let project = await this.project(signal, token);
@@ -1152,6 +1165,7 @@ class DirectAntigravityProvider {
       onUpstreamAttempt?.({ phase: 'start', base, model });
       try {
         attempted = true;
+        if (log) log.upstreamGenerationAttempts = (log.upstreamGenerationAttempts || 0) + 1;
         const response = await this.fetchImpl(url, {
           method: 'POST', signal,
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': this.userAgent },
@@ -1197,11 +1211,11 @@ class DirectAntigravityProvider {
           onUpstreamAccepted?.();
           break requestRounds;
         }
-        let text;
+        let text, rateLimit;
         try { text = await readBody(candidate); }
-        finally { if (candidate.status === 429) recordUpstream429(candidate, text); }
+        finally { if (candidate.status === 429) rateLimit = observe429(candidate, text); }
         const detail = upstreamErrorMessage(text);
-        lastFailure = { response: candidate, status: candidate.status, detail, diagnostic: redact(text) };
+        lastFailure = { response: candidate, status: candidate.status, detail, diagnostic: redact(text), rateLimit };
         if (isModelCapacityFailure(candidate.status, text)) capacityFailure = lastFailure;
         recordUpstreamFailure(candidate, text, bases.indexOf(base) + 1);
         const decision = nativeRetry ? nativeRetryDecision(candidate.status, text) : null;
@@ -1236,6 +1250,7 @@ class DirectAntigravityProvider {
         if (!retryable) {
           throw new DirectProviderError(detail ? `Antigravity 上游请求失败：${detail}` : 'Antigravity 上游请求失败。', {
             code: 'direct_upstream_error', status: candidate.status, details: decision || candidate.status === 429 ? redact(text) : detail,
+            ...rateLimit,
             retryAfterMs: candidate.status === 429 ? Math.max(retryAfterMs(candidate, 0, 0), retryInfoMs(429, text)) : undefined
           });
         }
@@ -1260,6 +1275,7 @@ class DirectAntigravityProvider {
       const detail = lastFailure?.detail || '';
       throw new DirectProviderError(detail ? `Antigravity 上游请求失败：${detail}` : 'Antigravity 上游请求失败。', {
         code: 'direct_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || detail,
+        ...lastFailure?.rateLimit,
         retryAfterMs: lastFailure?.status === 429 || isModelCapacityFailure(lastFailure?.status, lastFailure?.diagnostic)
           ? Math.max(retryAfterMs(lastFailure.response, 0, 0), retryInfoMs(lastFailure.status, lastFailure.diagnostic))
             || (lastFailure.status === 503 ? 60_000 : 0)
@@ -1285,12 +1301,12 @@ class DirectAntigravityProvider {
           const lines = data.split('\n');
           const values = lines.map(line => line === '[DONE]' ? null : jsonFromSseLine(line));
           if (!nativeEventBoundary && lines.every((line, i) => line === '[DONE]' || values[i])) {
-            for (const value of values) if (value) await consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response);
+            for (const value of values) if (value) await consumeUpstreamValue(value, state, onDelta, onThinkingDelta, response, observe429);
             return;
           }
           throw new GatewayError('上游 SSE 事件不是有效 JSON。', { code: 'invalid_upstream_response', status: 502 });
         }
-        await consumeUpstreamValue(parsed, state, onDelta, onThinkingDelta, response);
+        await consumeUpstreamValue(parsed, state, onDelta, onThinkingDelta, response, observe429);
       };
       const consumeLine = async line => {
         // Captured agy does not dispatch a JSON data line until the SSE event's
@@ -1319,7 +1335,7 @@ class DirectAntigravityProvider {
         reader.releaseLock();
       }
     } else {
-      await this._parseJson(await readBody(response), state, onDelta, onThinkingDelta, response);
+      await this._parseJson(await readBody(response), state, onDelta, onThinkingDelta, response, observe429);
     }
     } catch (error) {
       signal?.throwIfAborted();
@@ -1551,10 +1567,10 @@ class DirectAntigravityProvider {
     }
   }
 
-  async _parseJson(text, state, onDelta, onThinkingDelta, response) {
+  async _parseJson(text, state, onDelta, onThinkingDelta, response, observe429) {
     let body;
     try { body = JSON.parse(text || '{}'); } catch (error) { throw new DirectProviderError('Antigravity 直连响应不是 JSON。', { code: 'direct_response_invalid', status: 502, details: redact(text), cause: error }); }
-    await consumeUpstreamValue(body, state, onDelta, onThinkingDelta, response);
+    await consumeUpstreamValue(body, state, onDelta, onThinkingDelta, response, observe429);
     return state;
   }
 }
