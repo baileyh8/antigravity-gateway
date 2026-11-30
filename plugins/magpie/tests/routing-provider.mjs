@@ -6,12 +6,14 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
-const { AccountStore, AccountPool, ProxyManager, createAccountRouting, nativeCloudCodeFetch, resolveNativeBinary } =
+const { AccountStore, AccountPool, ProxyManager, createAccountRouting, createMagpieProvider, SchemaWorkerPool, nativeCloudCodeFetch, resolveNativeBinary } =
   createRequire(import.meta.url)('./core.cjs')
 const dir = os.homedir()
 const model = 'gemini-fixture'
 const models = [model, 'claude-fixture']
 const ids = ['A', 'B', 'C']
+const schemas = new SchemaWorkerPool({}, fileURLToPath(new URL('./schema-worker.cjs', import.meta.url)))
+const signature = Buffer.from(crypto.randomUUID()).toString('base64')
 const record = (file, event) => fs.appendFileSync(path.join(dir, file), JSON.stringify(event) + '\n')
 const store = new AccountStore({ configDir: dir })
 let core
@@ -36,7 +38,11 @@ async function start() {
   }
   const pool = new AccountPool({ store, proxyManager: proxies, providerFactory: account => ({
     listModels: async () => models,
-    send: async ({tag}, _model, {signal}) => {
+    modelInfo: () => ({ maxTokens: 8192, maxOutputTokens: 128 }),
+    send: async (normalized, _model, {signal}) => {
+      const parts = normalized.messages.flatMap(message => message.parts)
+      const receipt = parts.find(part => part.type === 'tool_result')
+      const tag = receipt ? 'signed-continuation' : normalized.messages.at(-1).text
       record('admitted.jsonl', {id: account.id, tag})
       if (tag.startsWith('gate-')) {
         const until = Date.now() + 12000
@@ -50,59 +56,50 @@ async function start() {
         'http://cloudcode-pa.googleapis.com/test/' + encodeURIComponent(tag), {signal})
       const actual = await response.text()
       if (!response.ok || actual !== account.id) throw Error('wrong bound exit')
-      return {text: actual, toolCalls: [], usage: {input_tokens: 10, output_tokens: 2, total_tokens: 12}}
+      const usage = {input_tokens: 10, cache_read_tokens: 4, output_tokens: 2, total_tokens: 12}
+      if (tag === 'signed-tool') {
+        return {text: '', toolCalls: [{id:'call_test',name:'read_meter',arguments:{slot:7},thoughtSignature:signature}],usage}
+      }
+      if (receipt) {
+        const calls = parts.filter(p => p.type === 'tool_call')
+        if (calls.length !== 1 || parts.filter(p => p.type === 'tool_result').length !== 1 ||
+            calls[0].thoughtSignature !== signature || calls[0].arguments.slot !== 7 ||
+            calls[0].name !== 'read_meter' || calls[0].id !== receipt.id || receipt.content !== 'fixture-ack') {
+          throw Error('tool receipt or signature changed')
+        }
+      }
+      return {text: actual, toolCalls: [], usage}
     }
   }) })
-  let snapshots
+  let snapshots = {}
   const lookup = id => snapshots[id]
   pool.quotaManager = {peek: lookup, get: lookup, getSchedulingSnapshot: lookup}
   const routing = createAccountRouting(pool, proxies)
-  return {routing, loadQuotas() {
+  function loadQuotas() {
     const fractions = JSON.parse(fs.readFileSync(path.join(dir, 'quota.json'), 'utf8'))
     snapshots = Object.fromEntries(ids.map(id => [id, {groups:[{id:'gemini',
       buckets:['5h','weekly'].map((window, i) => ({window,remainingFraction:fractions[id][i]}))}, {id:'3p',buckets:[{window:'weekly',remainingFraction:.80}]}]}]))
-  }}
-}
-
-function reply(body, text) {
-  const usage = {prompt_tokens:10,completion_tokens:2,total_tokens:12}
-  const base = {id:'chatcmpl-'+crypto.randomUUID(),model:body.model,created:Math.floor(Date.now()/1000)}
-  if (!body.stream) return Response.json({...base,object:'chat.completion',choices:[{
-    index:0,message:{role:'assistant',content:text},finish_reason:'stop'}],usage})
-  const chunks = [{choices:[{index:0,delta:{role:'assistant',content:text},finish_reason:null}]},
-    {choices:[{index:0,delta:{},finish_reason:'stop'}]},{choices:[],usage}]
-  return new Response(chunks.map(c=>'data: '+JSON.stringify({...base,object:'chat.completion.chunk',...c})+'\n\n').join('')
-    +'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})
-}
-
-export const RoutingAcceptance = async () => ({
-  config: async cfg => {
-    cfg.provider ??= {}
-    cfg.provider.agyembedded = {name:'AGY routing test',npm:'@ai-sdk/openai-compatible',
-      api:'http://127.0.0.1:1/v1',models:Object.fromEntries(models.map(id=>[id,{name:id,limit:{context:8192,output:128}}]))}
-  },
-  auth: {
-    provider:'agyembedded',
-    methods:[{type:'api',label:'Test login',keyless:true,prompts:[{type:'text',key:'id',message:'Fixture ID'}],
-      authorize:async ({id})=>{
-        if (!ids.includes(id)) return {type:'failed'}
-        const email = id.toLowerCase()+'@example.invalid'
-        store.save({id,email,enabled:true,accessToken:'synthetic'})
-        return {type:'success',key:'fixture-'+id,metadata:{email,routingId:id}}
-      }}],
+  }
+  return {pool, proxies, schemas, routing: {
+    ...routing,
     async selectAccount(input) {
-      const {routing,loadQuotas} = await (core ??= start())
-      loadQuotas()
       const result = await routing.selectAccount(input)
       record('plans.jsonl',{session:input.session,model:input.model,status:result.status || 200})
       return result
-    },
-    async cancelSelection(ticket) { (await core)?.routing.cancelSelection(ticket) },
-    loader: async getAuth => ({baseURL:'http://127.0.0.1:1/v1',fetch:async (_url, init)=>{
-      const body=JSON.parse(init.body)
-      const {routing}=await (core ??= start())
-      const result=await routing.dispatch(getAuth,init.headers,{tag:body.messages.at(-1).content},body.model,{signal:init.signal})
-      return reply(body,result.text)
-    }})
+    }
+  }, loadQuotas}
+}
+
+export const RoutingAcceptance = async () => createMagpieProvider(async () => {
+  const runtime = await (core ??= start())
+  if (fs.existsSync(path.join(dir, 'quota.json'))) runtime.loadQuotas()
+  return runtime
+}, [{
+  type:'api',label:'Test login',keyless:true,prompts:[{type:'text',key:'id',message:'Fixture ID'}],
+  async authorize({id}) {
+    if (!ids.includes(id)) return {type:'failed'}
+    const email = id.toLowerCase() + '@example.invalid'
+    store.save({id,email,enabled:true,accessToken:'synthetic'})
+    return {type:'success',key:'fixture-'+id,metadata:{email,routingId:id}}
   }
-})
+}])

@@ -1,6 +1,6 @@
 # Magpie 内嵌账号调度
 
-此目录是 AGY 的调度适配器和 Magpie 宿主源码补丁。适配器在插件进程内使用现有的 AccountPool、QuotaManager 和 ProxyManager。当前交付供开发集成，正式插件安装包及内置 OAuth 管理页仍在开发中。
+此目录包含 Magpie Provider 钩子、AGY 调度适配器和宿主源码补丁。适配器在插件进程内使用现有的 AccountPool、QuotaManager 和 ProxyManager。当前交付供开发集成，正式插件安装包及内置 OAuth 管理页仍在开发中。
 
 ## 调用路径
 
@@ -41,7 +41,13 @@ python3 "$agy_checkout/plugins/magpie/tests/run.py" "$magpie_binary"
 
 [宿主源码补丁](patches/magpie-0.1.5159-account-selection.patch) · [隔离宿主验收](tests/run.py)
 
-在上述隔离宿主上，经普通模型入口发起的会话首先选中 C（5 小时剩 98%、周剩 84%），连续 20 次成功后换到 A。三账号两个窗口都降到 20% 及以下时，第 6 轮换到 A。并发场景让测试代理暂缓回复，C 保持 5 笔在途时，第 6 笔已到达 A 的出口。显式点名 B 和仅授权 B 的调用方 Key 都由 B 执行。该 Key 点名 C 返回 403，全池触线返回 429 和 15 秒退避，这两次均未到达代理。显式配置的路由组可以在 Gemini 触线后使用仍有额度的 Claude 测试模型。成功的 38 笔在三个出口分别记录 C 32 笔、A 4 笔、B 2 笔，宿主账本的输出 token 逐账号吻合。
+在上述隔离宿主上，经普通模型入口发起的会话首先选中 C（5 小时剩 98%、周剩 84%），连续 20 次成功后换到 A。三账号两个窗口都降到 20% 及以下时，第 6 轮换到 A。并发场景让测试代理暂缓回复，C 保持 5 笔在途时，第 6 笔已到达 A 的出口。显式点名 B 和仅授权 B 的调用方 Key 都由 B 执行。该 Key 点名 C 返回 403，全池触线返回 429 和 15 秒退避，这两次均未到达代理。显式配置的路由组可以在 Gemini 触线后使用仍有额度的 Claude 测试模型。在 B 上另发一次工具调用和一次回执续接后，三个回环出口共记录 40 笔，C 32 笔、A 4 笔、B 4 笔。宿主账本按账号汇总的输出 token 与出口记录吻合。
+
+### 账号目录、额度与工具回执
+
+测试包通过 `createMagpieProvider` 注册账号选择、模型目录、额度和 Chat 调用。登录记录提供稳定账号 ID，模型目录取自该账号的绑定出口。额度钩子只读该账号的有效快照。Gemini 与 Claude/GPT 分别申报模型范围，宿主不会因其中一组耗尽就把另一组也算作耗尽。快照过期时显示缺少有效读数。
+
+Chat 入口复用独立网关的协议转换和 SSE 编码。隔离试验在 B 的工具响应中放入临时合成签名，下一轮由执行器逐项校验原签名、调用 ID、参数和唯一回执。流末核实缓存读取为 4 个 token。工具 Schema 校验在线程中执行，测试宿主从安装目录加载 worker，并禁止访问开发检出。此项验收覆盖协议和记账，Google 签发的真实工具签名仍需单独验证。
 
 ## Stravia 实现对照
 
@@ -58,4 +64,4 @@ StraviaPlatform 使用 AGPL-3.0。本次独立实现了接口与测试，没有�
 
 ## English
 
-This development adapter reserves one AGY account from the logins authorized by Magpie and transfers that reservation to the selected provider fetch. The gateway then bills the same login that actually served the request. The isolated macOS acceptance harness requires the opt-in host patch above. Its upstream is a loopback responder. No Google sign-in, deployment, or desktop application update is performed.
+This development adapter reserves one AGY account from the logins authorized by Magpie and transfers that reservation to the selected provider fetch. The gateway then bills the same login that actually served the request. The isolated macOS acceptance harness requires the opt-in host patch above. The harness installs the shared provider hooks, verifies the serving account’s catalog and native allowance card, and round-trips a synthetic tool signature and cached-token usage through Magpie. Its upstream is a loopback responder. No Google sign-in, deployment, or desktop application update is performed.

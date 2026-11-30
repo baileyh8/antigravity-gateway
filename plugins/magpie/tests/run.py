@@ -49,12 +49,16 @@ def package(home):
     pkg.mkdir()
     modules = {'AccountStore': 'src/account-store', 'AccountPool': 'src/account-pool',
                'ProxyManager': 'src/proxy-manager', 'createAccountRouting': 'plugins/magpie/account-routing',
+               'createMagpieProvider':'plugins/magpie/provider',
+               'SchemaWorkerPool':'src/schema-contract',
                'nativeCloudCodeFetch': 'src/agy-native-transport', 'resolveNativeBinary': 'src/agy-native-transport'}
     entry = home / 'bundle.cjs'
     entry.write_text('module.exports={' + ','.join(
         f'{name}:require({json.dumps(str(REPO / module))}).{name}' for name, module in modules.items()) + '}')
     subprocess.run(['bun', 'build', str(entry), '--target=bun', '--format=cjs', '--outfile='+str(pkg/'core.cjs')],
                    check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(['bun','build',str(REPO/'src/schema-worker.js'),'--target=bun','--format=cjs',
+                    '--outfile='+str(pkg/'schema-worker.cjs')],check=True,stdout=subprocess.DEVNULL)
     target = pkg / 'native/bin'
     target.mkdir(parents=True)
     arch = {'arm64': 'arm64', 'x86_64': 'x64'}[platform.machine()]
@@ -80,7 +84,7 @@ def exercise(get, gw, web, key, home, cli):
             return json.loads(data)['choices'][0]['message']['content']
         chunks = [json.loads(line[6:]) for line in data.decode().splitlines()
                   if line.startswith('data: ') and line[6:] != '[DONE]']
-        assert any(c.get('usage', {}).get('total_tokens') == 12 for c in chunks)
+        assert any((c.get('usage') or {}).get('total_tokens') == 12 for c in chunks)
         return ''.join(c['choices'][0]['delta'].get('content','') for c in chunks if c.get('choices'))
 
     def events(name):
@@ -134,9 +138,32 @@ def exercise(get, gw, web, key, home, cli):
     assert fallback in ('A','B','C')
     group_plans = [r for r in events('plans') if r['session'] == 'fallback']
     assert [(r['model'], r['status']) for r in group_plans] == [('gemini-fixture',429),('claude-fixture',200)], group_plans
+    # The same login must get exactly one receipt carrying the original signature.
+    headers = {**auth, 'X-Magpie-Session':'signed-history', 'X-Magpie-Account':pin}
+    quotas([.80,.80], [.80,.80], [.80,.80])
+    tools = [{'type':'function','function':{'name':'read_meter','parameters':{'type':'object',
+              'properties':{'slot':{'type':'integer'}},'required':['slot']}}}]
+    messages = [{'role':'user','content':'signed-tool'}]
+    def signed_turn(stream):
+        return get(gw+'/v1/chat/completions', {'model':MODEL,'messages':messages,'tools':tools,
+                   'stream':stream,'stream_options':{'include_usage':True}},headers,raw=stream)
+    tool_message = signed_turn(False)['choices'][0]['message']
+    assert len(tool_message['tool_calls']) == 1
+    tool = tool_message['tool_calls'][0]
+    assert json.loads(tool['function']['arguments']) == {'slot':7}
+    messages.extend([tool_message,{'role':'tool','tool_call_id':tool['id'],'content':'fixture-ack'}])
+    wire = signed_turn(True).decode()
+    assert wire.count('data: [DONE]') == 1
+    chunks = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith('data: {')]
+    assert ''.join(c['choices'][0]['delta'].get('content','') for c in chunks if c.get('choices')) == 'B'
+    assert any(c.get('usage',{}).get('prompt_tokens_details',{}).get('cached_tokens')==4 for c in chunks if c.get('usage'))
+    cards = get(web+'/api/usage/quotas/refresh?provider=agyembedded&user=b%40example.invalid', {})
+    card = next(c for c in cards if c.get('user') == 'b@example.invalid')
+    assert sorted((w['name'],w['period'],round(w['used'])) for w in card['windows']) == [
+        ('Claude/GPT · 7d',604800,20),('Gemini · 5h',18000,20),('Gemini · 7d',604800,20)]
     receipts = events('exits')
     actual = Counter(r['id'] for r in receipts)
-    assert len(receipts)==38 and len({r['tag'] for r in receipts}) == 38
+    assert len(receipts)==40 and len({r['tag'] for r in receipts}) == 40
     assert all(r['tag'] not in ('reserve','forbidden') for r in receipts)
     def ledger():
         rows = get(web+'/api/usage?period=today')['accounts']
@@ -145,7 +172,7 @@ def exercise(get, gw, web, key, home, cli):
     wait(lambda: ledger() == expected)
     print(json.dumps({'normalTurns':normal,'lowQuotaTurns':low,'overflow':overflow['id'],'pin':'B',
                       'restrictedKey':'B','groupFallback':fallback,'forbiddenPinStatus':403,'reserveStatus':429,'loopbackCalls':len(receipts),'callsByAccount':actual,
-                      'nativeLedgerMatches':True}))
+                      'nativeLedgerMatches':True,'quotaCardWindows':3,'signedToolReceipt':True}))
 
 
 def run(binary, home):

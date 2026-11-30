@@ -105,10 +105,14 @@ function createAnthropicTextEmitter(res, model) {
   };
 }
 
-function sendChatChunk(res, base, choices, { includeUsage = false, usage = null, usageKnown } = {}) {
-  writeStream(res, `data: ${JSON.stringify({ id: base.id, object: 'chat.completion.chunk', created: base.created,
+function chatChunk(base, choices, { includeUsage = false, usage = null, usageKnown } = {}) {
+  return `data: ${JSON.stringify({ id: base.id, object: 'chat.completion.chunk', created: base.created,
     model: base.model, choices, ...(includeUsage ? { usage } : {}),
-    ...(usageKnown === false ? { usage_known: false } : {}) })}\n\n`);
+    ...(usageKnown === false ? { usage_known: false } : {}) })}\n\n`;
+}
+
+function sendChatChunk(res, base, choices, options) {
+  writeStream(res, chatChunk(base, choices, options));
 }
 
 function createChatTextEmitter(res, model, { includeUsage = false } = {}) {
@@ -202,8 +206,7 @@ function emitAnthropicStream(res, body) {
   endStream(res);
 }
 
-function emitChatStream(res, body, { includeUsage = false } = {}) {
-  if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+function* chatCompletionEvents(body, { includeUsage = false } = {}) {
   const choice = body.choices[0];
   const first = { role: 'assistant' };
   if (choice.message.content) first.content = choice.message.content;
@@ -211,10 +214,15 @@ function emitChatStream(res, body, { includeUsage = false } = {}) {
   if (choice.message.tool_calls) first.tool_calls = choice.message.tool_calls.map((call, index) => ({ index, ...call }));
   if (choice.message.images) first.images = choice.message.images;
   if (choice.message.artifacts) first.artifacts = choice.message.artifacts;
-  sendChatChunk(res, body, [{ index: 0, delta: first, finish_reason: null }], { includeUsage });
-  sendChatChunk(res, body, [{ index: 0, delta: {}, finish_reason: choice.finish_reason }], { includeUsage, usageKnown: body.usage_known });
-  if (includeUsage) sendChatChunk(res, body, [], { includeUsage: true, usage: body.usage ?? null, usageKnown: body.usage_known });
-  writeStream(res, 'data: [DONE]\n\n');
+  yield chatChunk(body, [{ index: 0, delta: first, finish_reason: null }], { includeUsage });
+  yield chatChunk(body, [{ index: 0, delta: {}, finish_reason: choice.finish_reason }], { includeUsage, usageKnown: body.usage_known });
+  if (includeUsage) yield chatChunk(body, [], { includeUsage: true, usage: body.usage ?? null, usageKnown: body.usage_known });
+  yield 'data: [DONE]\n\n';
+}
+
+function emitChatStream(res, body, options) {
+  if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  for (const event of chatCompletionEvents(body, options)) writeStream(res, event);
   endStream(res);
 }
 
@@ -344,6 +352,7 @@ function emitResponsesStream(res, body) {
 }
 
 module.exports = {
+  chatCompletionEvents,
   beginSse,
   createAnthropicTextEmitter,
   createChatTextEmitter,
