@@ -80,7 +80,7 @@ export function ProxyPanel({
             </div>
           );
         })}
-        {!proxies.length ? <div className="muted small">还没有登记代理。Gemini App 账号添加前必须先添加代理。</div> : null}
+        {!proxies.length ? <div className="muted small">还没有登记代理。</div> : null}
       </div>
     </div>
   );

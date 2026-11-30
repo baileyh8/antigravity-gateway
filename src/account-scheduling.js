@@ -1,5 +1,7 @@
 'use strict';
 
+const { quotaGroupKind } = require('./quota-groups');
+
 // All transports share one policy; credentials, quota acquisition, health and
 // active upstream task ownership remain the responsibility of each provider.
 const DEFAULT_SESSION_TTL_SECONDS = 5 * 60 * 60;
@@ -56,9 +58,8 @@ function affinityActive(binding, now) {
 
 function modelGroup(model = '') {
   const id = String(model).replace(/^models\//, '').toLowerCase();
-  if (id.includes('argon')) return 'argon';
   if (/^(claude|gpt|o[1-9](?:-|$))/.test(id)) return 'claude-gpt';
-  if (!id || id.startsWith('gemini')) return 'gemini';
+  if (!id || id.startsWith('gemini') || /^argon(?:[-.]|$)/.test(id)) return 'gemini';
   return 'unknown';
 }
 
@@ -69,12 +70,8 @@ function quotaGroup(snapshot, model = '', provider = '') {
     return groups.find(group => group.id === 'gemini-robin') || null;
   }
   const kind = modelGroup(model);
-  return groups.find(group => {
-    const label = `${group.id || ''} ${group.displayName || ''}`.toLowerCase();
-    if (/argon/.test(label)) return kind === 'argon';
-    if (/claude|gpt|(?:^|\s)3p(?:$|\s)/.test(label)) return kind === 'claude-gpt';
-    return /gemini/.test(label) && kind === 'gemini';
-  }) || null;
+  if (kind === 'unknown') return null;
+  return groups.find(group => quotaGroupKind(group) === kind) || null;
 }
 
 function activeBuckets(group, now) {

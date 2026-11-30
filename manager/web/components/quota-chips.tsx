@@ -9,7 +9,7 @@ export function QuotaChips({ account }: { account: Account }) {
         const cell = lowest[kind];
         const percent = cell ? Math.round(cell.fraction * 100) : null;
         const tone = percent == null ? 'missing' : percent < 20 ? 'low' : percent < 50 ? 'warn' : '';
-        const short = label === 'Claude / GPT' ? 'C' : label === 'Gemini' ? 'G' : 'A';
+        const short = kind === 'gemini' ? 'G' : 'C';
         const title = cell ? `${label} · ${cell.bucketLabel}最低 ${percent}%` : `${label} · 无额度数据`;
         return (
           <span className={`quota-chip ${tone}`} key={kind} title={title}>

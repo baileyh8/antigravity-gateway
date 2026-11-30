@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- 修复 .52 中 Cloud Code Argon 漏用 Gemini 额度保留线的问题。调度和后台统一读取 Gemini 的 5 小时与周余额，升级时迁移有效的会话绑定。账号仍可使用上游目录保留的 Argon，启动推荐清单移除 Argon。
+- Cloud Code Argon now shares Gemini quota reserves and affinity budgets. Ignore obsolete standalone Argon balances, migrate active bindings on upgrade, and remove Argon from startup recommendations. Model availability follows discovery.
+
 ## 1.7.1-bailey.52 - 2026-11-30
 
 - Responses 续接按调用 ID 和响应分支校验工具回执。客户端显式重建历史时，网关可恢复同一授权会话中已核实的待回执工具调用，保留签名，并避免重复追加相同的起始指令。

@@ -10,15 +10,15 @@ const now = Date.parse('2026-11-02T00:00:00Z');
 const group = (id, remaining, window = 'weekly') => ({ id, buckets: [{ window, remainingFraction: remaining, available: remaining > 0, resetTime: new Date(now + 3600000).toISOString() }] });
 const record = id => ({ account: { id, weight: 1 } });
 
-test('Gemini, Claude/GPT and Argon choose their own quota group, including separate weekly-only Argon', () => {
+test('Cloud Code ranks Argon with Gemini and ignores the retired weekly-only bucket', () => {
   const entries = [record('gemini'), record('claude'), record('argon')];
   const snapshots = entries.map((entry, i) => ({ groups: [group('gemini', i === 0 ? .9 : 0), group('3p', i === 1 ? .9 : 0), group('gemini-argon-wtu', i === 2 ? .9 : 0)] }));
-  for (const [model, expected] of [['gemini-3.8-flash-high','gemini'],['claude-opus-5-5-high','claude'],['gpt-oss-120b-medium','claude'],['gemini-4-argon-low','argon']]) {
+  for (const [model, expected] of [['gemini-3.8-flash-high','gemini'],['claude-opus-5-5-high','claude'],['gpt-oss-120b-medium','claude'],['gemini-4-argon-low','gemini']]) {
     const ranks = entries.map((entry, i) => quotaRank(entry, snapshots[i], now, false, model, 'cloudcode'));
     assert.equal(weightedPickWithRanks(ranks, new Map()).account.id, expected);
   }
   assert.equal(quotaGroup(snapshots[0], 'custom-model'), null);
-  assert.equal(modelGroup('models/gemini-4-argon-high'), 'argon');
+  assert.equal(modelGroup('models/gemini-4-argon-high'), 'gemini');
 });
 
 test('exhausted five-hour quota affects only its model group; passed reset windows are stale', () => {
@@ -29,9 +29,11 @@ test('exhausted five-hour quota affects only its model group; passed reset windo
   assert.equal(quotaRank(record('a'),snapshot,now,false,'claude-test','cloudcode').depleted,0);
 });
 
-test('Argon never borrows Cloud Code Gemini quota; Robin/Windows explicitly use their GXU pool', () => {
+test('Cloud Argon uses the shared Gemini snapshot; legacy-only data cannot replace it', () => {
   const snapshot = { groups: [group('gemini', .8)] };
-  assert.equal(quotaGroup(snapshot, 'gemini-4-argon'),null);
+  assert.equal(quotaGroup(snapshot, 'gemini-4-argon').id, 'gemini');
+  assert.equal(quotaGroup({groups: [group('gemini-argon-wtu', .99)]}, 'gemini-4-argon'), null);
+  assert.equal(quotaGroup({groups: [group('gemini-robin', .99)]}, 'gemini-4-argon', 'cloudcode'), null);
   snapshot.groups.push(group('gemini-robin', .6));
   assert.equal(quotaGroup(snapshot, 'gemini-4-argon','robin').id,'gemini-robin');
 });
@@ -41,7 +43,7 @@ test('weighted round-robin state is independent between model groups', () => {
   const snapshot = { groups:[group('gemini',.7),group('3p',.7)] };
   const pick = model => weightedPickWithRanks(entries.map(entry => quotaRank(entry,snapshot,now,false,model,'cloudcode')),weights).account.id;
   assert.equal(pick('gemini-test'),'a'); assert.equal(pick('claude-test'),'a');
-  assert.equal(pick('gemini-test'),'b'); assert.equal(pick('gpt-test'),'b');
+  assert.equal(pick('gemini-4-argon-high'),'b'); assert.equal(pick('gpt-test'),'b');
 });
 
 test('a busy bound account uses another account before queueing, across different model families', async t => {

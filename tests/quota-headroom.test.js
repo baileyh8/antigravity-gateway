@@ -65,15 +65,15 @@ test('native float noise ties stably and partial or absent telemetry never inven
   assert.deepEqual(Array.from({length:4},()=>weightedPickWithRanks(ranks,weights).account.id),['a','b','a','b']);
 });
 
-test('Gemini, Claude/GPT, Cloud Argon and Robin GXU use only their own balances and window reserve', () => {
-  const value={groups:[...snapshot(.9,.09).groups,...snapshot(.6,.8,'3p').groups,
-    ...snapshot(.7,null,'gemini-argon-wtu').groups,...snapshot(.8,.09,'gemini-robin').groups]};
+test('Argon shares the Cloud Code Gemini reserve and stays isolated from Claude/GPT and Robin GXU', () => {
+  const value={groups:[...snapshot(.7,null,'gemini-argon-wtu').groups,...snapshot(.8,.50,'gemini-robin').groups,
+    ...snapshot(.9,.09).groups,...snapshot(.6,.8,'3p').groups]};
   for(const [model,provider,held] of [['gemini-test','cloudcode',true],['claude-test','cloudcode',false],
-    ['gpt-test','cloudcode',false],['gemini-4-argon','cloudcode',false],['gemini-4-argon','robin',true]]) {
+    ['gpt-test','cloudcode',false],['gemini-4-argon','cloudcode',true],['gemini-4-argon','robin',false]]) {
     assert.equal(quotaReserveReached(value,NOW,model,provider),held);
   }
-  assert.equal(pick([rank('low',.3,null,{group:'gemini-argon-wtu',model:'gemini-4-argon'}),
-    rank('high',.8,null,{group:'gemini-argon-wtu',model:'gemini-4-argon'})]),'high');
+  assert.equal(pick([rank('low',.3,null,{group:'gemini',model:'gemini-4-argon'}),
+    rank('high',.8,null,{group:'gemini',model:'gemini-4-argon'})]),'high');
 });
 
 test('5h reserve cannot return through fallback and ranking re-evaluates when balances change', () => {

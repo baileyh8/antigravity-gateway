@@ -159,7 +159,7 @@ class AccountPool {
     for (const [routingKey, value] of Object.entries(state.affinities)) {
       const at = Number(value?.at);
       if (routingKey && value?.accountId && Number.isFinite(at)) {
-        this.sessions.set(routingKey, normalizeAffinity({ ...value, at }));
+        this.sessions.set(routingKey, normalizeAffinity({ ...value, at }, this.now()));
       }
     }
     for (const [accountId, value] of Object.entries(state.health)) {

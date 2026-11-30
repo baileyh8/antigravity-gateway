@@ -229,6 +229,31 @@ test('null, empty or boolean summary fractions do not become exhausted quota buc
   assert.equal(groups[0].buckets[0].available, false);
 });
 
+test('summary refresh and disk reload drop legacy Argon buckets without transferring their balance', async t => {
+  const legacy = { ...usageBody.groups[0], groupId: 'gemini-argon-wtu' };
+  const current = { ...usageBody.groups[0], displayName: 'Gemini (includes Argon)' };
+  const { manager, directory, accountPool } = fixture(t, {
+    fetch: async () => Response.json({ groups: [legacy, current] })
+  });
+  await manager.refreshAccount('0');
+  const snapshot = manager.peek('0');
+  assert.deepEqual(snapshot.groups.map(g => g.id), ['gemini']);
+  const oldGroup = { ...snapshot.groups[0], id: legacy.groupId, available: false };
+  const old = { ...snapshot, groups: [oldGroup], available: false };
+  fs.writeFileSync(manager.file, JSON.stringify({
+    mixed: { ...old, groups: [oldGroup, ...snapshot.groups] }, legacy: old,
+    model: { ...old, models: { 'gemini-test': { available: true } }, modelsExpiresAt: snapshot.expiresAt },
+    stale: { ...old, models: { 'gemini-test': { available: true } }, modelsExpiresAt: new Date(NOW - 1).toISOString() }
+  }));
+  const reload = new QuotaManager({ configDir: directory, accountPool, now: () => NOW });
+  assert.deepEqual(reload.peek('mixed').groups, snapshot.groups);
+  assert.equal(reload.peek('mixed').available, true);
+  assert.deepEqual(reload.peek('legacy').groups, []);
+  assert.equal(reload.peek('legacy').available, null);
+  assert.equal(reload.get('model', 'gemini-test').accountAvailable, true);
+  assert.equal(reload.peek('stale').available, null);
+});
+
 test('a quota challenge after a pool reload marks the current account entry unhealthy', async (t) => {
   const { manager, directory } = fixture(t);
   const store = new AccountStore({ configDir: directory });

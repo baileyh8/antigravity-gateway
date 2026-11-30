@@ -37,7 +37,6 @@ function fixture(t, channel, definitions, send) {
   definitions.forEach((definition, index) => {
     const id = `account-${index}`;
     const quota = snapshot(definition);
-    if (quota.groups.length) quota.groups[0].id = 'gemini-argon-wtu';
     snapshots.set(id, quota);
     store.save({ id, subjectId: id, email: `${id}@example.com`, accessToken: 'test-only', projectId: 'test',
       providerType: 'cloudcode', accountType: 'antigravity', authMethod: 'oauth', capabilities: [MODEL], weight: definition.weight || 1 });
@@ -61,7 +60,6 @@ function fixture(t, channel, definitions, send) {
   t.after(() => { pool.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
   const setQuota = (id, definition) => {
     const quota = snapshot(definition);
-    if (quota.groups.length) quota.groups[0].id = 'gemini-argon-wtu';
     snapshots.set(id, quota);
   };
   return { pool, store, factory, setQuota, reads: () => reads, advance: ms => { time += ms; },

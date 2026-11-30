@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { currentQuotaGroups } = require('./quota-groups');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -49,7 +50,7 @@ function modelQuotaSnapshot(body) {
 
 function usageQuotaSnapshot(body) {
   const groups = Array.isArray(body?.groups) ? body.groups : [];
-  return groups.map((group, groupIndex) => {
+  const normalized = groups.map((group, groupIndex) => {
     const buckets = (Array.isArray(group?.buckets) ? group.buckets : []).flatMap((bucket, bucketIndex) => {
       const rawRemaining = bucket?.remainingFraction ?? bucket?.remaining_fraction;
       const remaining = rawRemaining == null || String(rawRemaining).trim() === '' || typeof rawRemaining === 'boolean' ? NaN : Number(rawRemaining);
@@ -72,6 +73,14 @@ function usageQuotaSnapshot(body) {
       available: buckets.length ? buckets.every((bucket) => bucket.available) : null
     };
   }).filter((group) => group.buckets.length);
+  return currentQuotaGroups(normalized);
+}
+
+function snapshotAvailability(groups, groupsExpiresAt, models, modelsExpiresAt, now, creditAvailable) {
+  if (groups.length && Date.parse(groupsExpiresAt) > now) return groups.some(group => group.available);
+  const values = Object.values(models);
+  if (values.length && Date.parse(modelsExpiresAt) > now) return values.some(item => item.available);
+  return creditAvailable;
 }
 
 async function fetchJson(provider, token, path, body) {
@@ -123,7 +132,16 @@ class QuotaManager {
   load() {
     try {
       const body = JSON.parse(this.fs.readFileSync(this.file, 'utf8'));
-      return body && typeof body === 'object' ? body : {};
+      if (!body || typeof body !== 'object') return {};
+      for (const snapshot of Object.values(body)) {
+        if (!Array.isArray(snapshot?.groups)) continue;
+        const groups = currentQuotaGroups(snapshot.groups);
+        if (groups.length === snapshot.groups.length) continue;
+        snapshot.groups = groups;
+        snapshot.available = snapshotAvailability(groups, snapshot.groupsExpiresAt || snapshot.expiresAt,
+          snapshot.models || {}, snapshot.modelsExpiresAt || snapshot.expiresAt, this.now(), null);
+      }
+      return body;
     } catch { return {}; }
   }
 
@@ -282,11 +300,8 @@ class QuotaManager {
       const expiresAt = new Date(now + this.intervalMs).toISOString();
       const groupsExpiresAt = usageResult.status === 'fulfilled' ? expiresAt : previous.groupsExpiresAt || previous.expiresAt || '';
       const modelsExpiresAt = modelsCurrent ? expiresAt : previous.modelsExpiresAt || previous.expiresAt || '';
-      const values = Object.values(models);
-      const available = groups.length && Date.parse(groupsExpiresAt) > now
-        ? groups.some((group) => group.available)
-        : values.length && Date.parse(modelsExpiresAt) > now ? values.some((item) => item.available)
-          : !summaryOnly && loadResult.status === 'fulfilled' ? credits.available : null;
+      const available = snapshotAvailability(groups, groupsExpiresAt, models, modelsExpiresAt, now,
+        !summaryOnly && loadResult.status === 'fulfilled' ? credits.available : null);
       const snapshot = {
         ...previous,
         accountId,

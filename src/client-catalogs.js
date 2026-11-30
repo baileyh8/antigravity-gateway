@@ -76,7 +76,6 @@ function featuredModels(models) {
     /^gemini-3\.[78](?:[.-]|$)/i.test(model)
     || model === 'claude-opus-4-6-thinking'
     || model === 'claude-sonnet-4-6'
-    || model === ARGON_MODEL
   ));
 }
 
