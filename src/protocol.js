@@ -613,14 +613,16 @@ function replayedResponseInstructions(history, historyPrefixLength, incoming, le
     return prefix.length;
   }
   // An item ID can establish provenance for a partial replay. Only remove an
-  // ordered run at the start, so moving an instruction past another survives.
+  // ordered run at the start, with each ID unique in the cached instructions.
   const positions = new Map();
-  history.forEach((item, index) => { if (item.id) positions.set(item.id, index); });
+  history.forEach((item, index) => {
+    if (item.id) positions.set(item.id, positions.has(item.id) ? -1 : index);
+  });
   let count = 0, last = -1;
   for (let index = 0; index < leadingCount; index++) {
     const item = incoming[index];
     const position = positions.get(item.id);
-    if (position === undefined || !same(history[position], item)) continue;
+    if (position === undefined || position < 0 || !same(history[position], item)) continue;
     if (index !== count || position <= last) return 0;
     last = position;
     count++;

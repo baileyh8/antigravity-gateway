@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { retainedBytes } = require('./resource-budget');
 const { detectNativeCompaction } = require('./agy-client-compaction');
 const { capturedNativeClient } = require('./agy-client-profile');
-const { trailingToolResultIds } = require('./tool-history');
+const { pendingToolCallsFromHistory, trailingToolResultIds } = require('./tool-history');
 
 const DEFAULT_TTL_MS = 60 * 60_000;
 const DEFAULT_CAPACITY = 2000;
@@ -119,6 +119,18 @@ function responseScope(req, payload = {}) {
 
 function callerScope(req) {
   return responseScope(req);
+}
+
+function responseToolCallProof(item) {
+  if (!item || item.role != null || typeof item.id !== 'string' || !item.id
+      || typeof item.call_id !== 'string' || !item.call_id || typeof item.name !== 'string') return null;
+  const kind = item.type === 'custom_tool_call' ? 'custom' : item.type === 'function_call' ? 'function' : null;
+  if (!kind) return null;
+  const input = kind === 'custom' ? item.input : item.arguments;
+  if (typeof input !== 'string') return null;
+  // The issued item ID distinguishes identical calls made in different turns.
+  const proof = digest(JSON.stringify([item.id, item.call_id, item.type, item.name, item.namespace ?? null, input]));
+  return { proof, kind };
 }
 
 function fallbackSeed(payload = {}, normalized = {}) {
@@ -291,10 +303,42 @@ class SessionManager {
     return this.responses.has(String(id || ''));
   }
 
-  bindResponse(id, req, value, payload = {}) {
+  recoverResponseToolCalls(req, payload, messages) {
+    if (!Array.isArray(payload.input) || !explicitSessionId(req, payload, { legacy: false })) return [];
+    const pending = pendingToolCallsFromHistory(messages);
+    if (!pending.size) return [];
+    const proofs = new Map();
+    for (const item of payload.input) {
+      const kind = pending.get(item?.call_id);
+      if (!kind) continue;
+      const issued = responseToolCallProof(item);
+      if (issued?.kind === kind) proofs.set(issued.proof, [item.call_id, kind]);
+    }
+    if (!proofs.size) return [];
+    this.cleanup();
+    const scope = responseScope(req, payload);
+    const recovered = [];
+    // Only responses that are still stored can establish provenance. Looking
+    // up proof neither extends their lifetime nor consumes another branch.
+    for (const response of this.responses.values()) {
+      if (response.scope !== scope) continue;
+      for (const proof of response.issuedToolCallProofs || []) {
+        const call = proofs.get(proof);
+        if (!call) continue;
+        recovered.push(call);
+        proofs.delete(proof);
+      }
+      if (!proofs.size) break;
+    }
+    return recovered;
+  }
+
+  bindResponse(id, req, value, payload = {}, output = []) {
     this.cleanup();
     this.deleteResponse(id);
     const entry = { ...value, scope: responseScope(req, payload), at: Date.now() };
+    const proofs = output.map(item => responseToolCallProof(item)?.proof).filter(Boolean);
+    if (proofs.length) entry.issuedToolCallProofs = proofs;
     const bytes = retainedBytes(entry);
     if (payload.store === false || bytes > this.maxBytes) return false;
     this.responses.set(id, entry);

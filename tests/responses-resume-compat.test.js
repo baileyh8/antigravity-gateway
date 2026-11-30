@@ -17,6 +17,7 @@ delete process.env.AGY_MULTI_KEY;
 const { AccountPool } = require('../src/account-pool');
 const { AccountStore } = require('../src/account-store');
 const { normalizeResponses, GatewayError } = require('../src/protocol');
+const { SessionManager } = require('../src/session-manager');
 const account = new AccountStore({ configDir: directory }).save({
   id: 'synthetic-responses-account', accessToken: 'synthetic-fixture-token', projectId: 'synthetic-responses-project'
 });
@@ -132,6 +133,56 @@ test('Responses validates a whole receipt batch against its referenced branch be
   assert.deepEqual(receiptIds(observed.at(-1)), ['call-B', 'call-A', 'call-C']);
 });
 
+test('Responses rebuilds a cached branch from the exact calls returned in the same session', async t => {
+  const { observed, post } = await fixture(t);
+  const parent = await post(first);
+  const history = (calls, outputs = [ordered[0]]) => ({ input: [first.input.at(-1), ...calls, ...outputs] });
+  const rebuilt = await post(history(parent.output));
+  assert.deepEqual(receiptIds(observed.at(-1)), ['call-B']);
+  const resume = (id, input) => ({ previous_response_id: id, input });
+  await post(resume(rebuilt.id, ordered.slice(1)));
+  assert.deepEqual(receiptIds(observed.at(-1)), ['call-B', 'call-A', 'call-C']);
+  assert.equal((await post(resume(rebuilt.id, [receipt('B')]), 400)).error.code, 'tool_result_not_pending');
+  assert.equal((await post(resume(rebuilt.id, [receipt('C')]), 400)).error.code, 'tool_result_type_mismatch');
+  await post(resume(parent.id, ordered));
+  assert.deepEqual(receiptIds(observed.at(-1)), ['call-B', 'call-A', 'call-C']);
+
+  const expectIneligible = async (body, headers = {}) => {
+    const branch = await post(body, 200, headers);
+    assert.equal((await post(resume(branch.id, [receipt('A')]), 400, headers)).error.code, 'tool_result_not_pending');
+  };
+  const [a, b, c] = parent.output;
+  for (const headers of [{ 'x-session-id': 'rebuilt-other-session' }, { authorization: 'Bearer rebuilt-other-key' },
+    { 'x-client-id': 'rebuilt-other-client' }, { 'x-thread-id': 'rebuilt-child-thread' }]) {
+    await expectIneligible(history(parent.output), headers);
+  }
+  for (const altered of [{ ...a, id: 'fc_unissued' }, { ...a, namespace: 'beta' }, { ...a, arguments: '{"changed":true}' },
+    { ...a, type: 'custom_tool_call', input: 'forged kind' }]) {
+    await expectIneligible(history([altered, b, c]));
+  }
+  await expectIneligible(history([a, b, c, a]));
+  await expectIneligible(history(parent.output, [receipt('B'), receipt('A'), a]));
+  const privateSource = await post({ ...first, store: false });
+  await expectIneligible(history(privateSource.output));
+  const anonymousSource = await post(first, 200, { 'x-session-id': '' });
+  await expectIneligible(history(anonymousSource.output), { 'x-session-id': '' });
+});
+
+test('Rebuilding from issued Responses calls does not extend their cache lifetime', t => {
+  let now = 100_000;
+  t.mock.method(Date, 'now', () => now);
+  const manager = new SessionManager({ ttlMs: 60_000 });
+  const req = { headers: { 'x-session-id': 'expiry-test' } };
+  const input = [{ type: 'function_call', id: 'fc_issued', call_id: 'call-A', name: 'lookup', arguments: '{}' }];
+  const messages = normalizeResponses({ input }).messages;
+  manager.bindResponse('resp_source', req, { messages }, {}, input);
+  now += 59_000;
+  assert.deepEqual(manager.recoverResponseToolCalls(req, { input }, messages), [['call-A', 'function']]);
+  now += 1_001;
+  assert.deepEqual(manager.recoverResponseToolCalls(req, { input }, messages), []);
+  assert.equal(manager.hasResponse('resp_source'), false);
+});
+
 test('Responses removes a replayed instruction prefix while preserving new instruction sources and order', async t => {
   const { observed, post } = await fixture(t);
   const parent = await post(first);
@@ -191,4 +242,19 @@ test('Responses retains legacy receipt and instruction cache compatibility', () 
   assert.throws(() => normalizeResponses({ input: 'Continue.' }, { system: 'Missing provenance', messages: [] }),
     { code: 'response_history_unavailable' });
   assert.deepEqual(previous, snapshot);
+});
+
+test('Responses preserves a partial instruction when the same ID exists across summary scopes', async t => {
+  const { observed, post } = await fixture(t);
+  const initialSystem = instruction('system', system.content[0].text, 'msg-ambiguous-system');
+  const initialDeveloper = instruction('developer', developer.content[0].text, 'msg-ambiguous-developer');
+  const root = await post({ input: [initialSystem, initialDeveloper, { role: 'user', content: 'Initial work.' }] });
+  const scoped = await post({ previous_response_id: root.id, input: [summary, initialDeveloper] });
+  const project = input => input.instructionMessages.map(({ role, text, id }) => [role, text, id]);
+  const expected = [initialSystem, initialDeveloper, initialDeveloper].map(item => [item.role, item.content[0].text, item.id]);
+  assert.deepEqual(project(observed.at(-1)), expected);
+  await post({ previous_response_id: scoped.id, input: [initialDeveloper, { role: 'user', content: 'Further work.' }] });
+  assert.deepEqual(project(observed.at(-1)), [...expected, expected.at(-1)]);
+  await post({ previous_response_id: scoped.id, input: [initialSystem, initialDeveloper] });
+  assert.deepEqual(project(observed.at(-1)), expected, 'ordered full prefix still establishes provenance');
 });

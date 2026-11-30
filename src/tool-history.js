@@ -33,14 +33,18 @@ function hasToolResultHistory(normalized, ids = trailingToolResultIds(normalized
   return received.size === wanted.size;
 }
 
-// Older Responses snapshots store the transcript without pending metadata.
+// A repeated call ID or any receipt in this transcript rules out a pending
+// call. The transcript alone does not establish who issued a call.
 function pendingToolCallsFromHistory(messages) {
   const pending = new Map();
+  const seen = new Set();
   for (const message of messages) {
     for (const part of message.parts || []) {
-      if (part?.type === 'tool_call' && message.role === 'assistant' && part.id && part.name) {
+      if (!part?.id || (part.type !== 'tool_call' && part.type !== 'tool_result')) continue;
+      if (part.type === 'tool_call' && message.role === 'assistant' && part.name && !seen.has(part.id)) {
         pending.set(part.id, part.kind === 'custom' ? 'custom' : 'function');
-      } else if (part?.type === 'tool_result') pending.delete(part.id);
+      } else pending.delete(part.id);
+      seen.add(part.id);
     }
   }
   return pending;

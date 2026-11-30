@@ -1133,6 +1133,8 @@ async function handleResponses(payload, req, res, signal) {
     throw new GatewayError('previous_response_id 不属于当前客户端会话。', { code: 'previous_response_not_found', status: 400 });
   }
   const normalized = await normalizeResponsesAsync(payload, previous, { signal });
+  const pendingToolCalls = new Map(previous ? normalized.pendingToolCalls
+    : SESSION_MANAGER.recoverResponseToolCalls(req, payload, normalized.messages));
   const logContext = requestContext();
   if (logContext) { logContext.stream = Boolean(normalized.stream); logContext.bytes = Number(req.bodyBytes) || 0; }
   const model = await resolveModel(normalized.model);
@@ -1163,7 +1165,6 @@ async function handleResponses(payload, req, res, signal) {
   } finally { stopHeartbeat?.(); }
   SESSION_MANAGER.bindToolCalls(identity, result.toolCalls);
   const body = responsesResponse(normalized.model || model, result, responseId);
-  const pendingToolCalls = new Map(normalized.pendingToolCalls);
   for (const call of result.toolCalls) pendingToolCalls.set(call.id, call.kind === 'custom' ? 'custom' : 'function');
   const stored = SESSION_MANAGER.bindResponse(responseId, req, {
     sessionId,
@@ -1189,7 +1190,7 @@ async function handleResponses(payload, req, res, signal) {
         }))
       ]
     }]
-  }, payload);
+  }, payload, body.output);
   body.store = stored;
   if (liveEmitter) liveEmitter.finish(body);
   else if (normalized.stream) emitResponsesStream(res, body);
