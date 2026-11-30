@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.7.1-bailey.52 - 2026-11-30
 
+- Responses 续接按调用 ID 和响应分支校验工具回执。客户端显式重建历史时，网关可恢复同一授权会话中已核实的待回执工具调用，保留签名，并避免重复追加相同的起始指令。
+- Responses validates tool outputs against their call IDs and response branch. When a client rebuilds history, the gateway can restore verified pending calls within the same authorized session, retain signatures, and avoid duplicating replayed leading instructions.
 - 默认工具适配按完整声明匹配文件操作，未知工具使用原 Schema。三协议统一处理生成参数别名和文本块，校验声明冲突，Chat 转发保留串行工具约束。离线诊断按端点和请求体判断协议。工具计数改为线性扫描。
 - Match file operations by declaration and preserve unknown tools through their source schemas. Normalize generation controls and text blocks across protocols, reject conflicting declarations, and retain the serial-tool constraint on Chat. Offline diagnostics use the endpoint and body shape. Tool counting takes linear time.
 - 缺少结构化账号限流证据的生成 429 立即返回，保留安全首错和有效退避，不换入口或账号，不给账号加冷却。
