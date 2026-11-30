@@ -1,12 +1,13 @@
 "use strict";
 const crypto = require("node:crypto");
 const { OAuthFlow } = require("../../src/oauth-flow");
+const { poolLogin } = require("./pool-identity");
 
 function loginReference(account) {
   return {
     type: "success",
     key: "agy-reference-" + account.id,
-    metadata: { email: account.email, routingId: account.id },
+    metadata: { email: account.email, routingId: account.id, kind: "quota" },
   };
 }
 function loginMethods(getRuntime, options = {}) {
@@ -101,6 +102,12 @@ function loginMethods(getRuntime, options = {}) {
           return { type: "failed", error: "账号不存在或未绑定出口" };
         return loginReference(account);
       },
+    },
+    {
+      type: "api",
+      label: "启用 AGY 账号池（调用入口）",
+      keyless: true,
+      async authorize() { return poolLogin(); },
     },
   ];
 }

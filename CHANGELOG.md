@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.1-bailey.54 — 2026-12-01
+
+- Magpie 插件升级至 0.2.0：通过标准 Provider 接口使用官方宿主，移除选号票据与宿主补丁依赖，保留官方自动更新。
+- 新增 AGY 账号池登录入口，复用完整持久账号池调度；各真实登录只展示额度。Magpie 原生总账按池记账，实际账号明细保留在插件中，不重复上报用量。
+- 保留固定出口、模型权限、20／5 轮亲和、每账号 5 路及额度保留线。旧单账号 Key 不自动扩权，须显式授权池入口。
+- 429 明确标注对应模型，修复某一模型组到额度保留线后宿主连带冷却整个池的问题。
+- Embedded plugin 0.2.0 runs on official Magpie without selection hooks. Pool-only generation and quota-only login references retain AGY admission, fixed proxies and signed tool semantics. Native usage is recorded once under the pool. Explicit migration preserves restricted-key boundaries; model-named rate/quota errors prevent cross-pool cooldowns.
+
 ## 1.7.1-bailey.53 — 2026-12-01
 
 - 发布 Magpie 内嵌插件 0.1.0，提供独立账号库、现有 OAuth 登录、固定出口、实时模型和额度、紧凑管理页及 30 天请求日志。
@@ -426,12 +434,7 @@ English: HTTP/2 and per-model parameters are aligned with captured agy 1.5.7 beh
 - Retain provider validation, credential redaction and proxy safety tests on the new admin API; reject invalid/repeated account-provider selectors.
 - Upstream review through 54ae06e (v1.7.2): no wholesale merge; its OAuth hardening is a separately assessed candidate, not included by this removal.
 
-## 1.7.1-bailey.53 — 2026-12-01
-
-- 发布 Magpie 内嵌插件 0.1.0，提供独立账号库、现有 OAuth 登录、固定出口、实时模型和额度、紧凑管理页及 30 天请求日志。
-- 提供需要选号钩子的配套 Magpie CLI 构建与源码补丁。真实 Hydrogen High 工具调用及原签名续接通过，原生账号账本核对一致。
-- 从安装包加载 Schema worker，并共享 Chat SSE 编码，保留工具元数据及缓存用量。
-- Ship the embedded Magpie provider with fixed account proxies, scoped quotas and native usage attribution. Includes opt-in companion hosts. Real Hydrogen High tool generation and signed continuation passed. — 1.7.1-bailey.1
+## 1.7.1-bailey.1
 
 - Display the separate Gemini 4 Argon quota group by name and keep long quota descriptions from squeezing its heading.
 

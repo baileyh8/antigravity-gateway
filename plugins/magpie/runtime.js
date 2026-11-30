@@ -30,7 +30,7 @@ const {
   SchemaWorkerPool,
   closeSchemaWorkers,
 } = require("../../src/schema-contract");
-const { createAccountRouting } = require("./account-routing");
+const { createPoolDispatch } = require("./pool-dispatch");
 const { prepareNativeMultimodal } = require("../../src/protocol");
 const { MediaStore } = require("../../src/multimedia");
 
@@ -113,7 +113,7 @@ async function createRuntime(options = {}) {
     });
     quota = new QuotaManager({ configDir, accountPool: pool });
     pool.quotaManager = quota;
-    const routing = createAccountRouting(pool, proxies);
+    const routing = createPoolDispatch(pool, proxies);
     const dispatch = routing.dispatch;
     routing.dispatch = async (
       getAuth,

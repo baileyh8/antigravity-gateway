@@ -45,7 +45,7 @@
 
 ## 中文
 
-Magpie 内嵌插件 0.1.0 提供另一种安装方式，账号、额度、调度和日志在插件内运行。安装要求、配套宿主和验收范围见[插件说明](plugins/magpie/README.md)。
+Magpie 内嵌插件 0.2.0 提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。池入口负责调用，真实账号分别展示额度，账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
 
 ### 简介与核心能力
 
@@ -468,7 +468,7 @@ npm uninstall --global antigravity-gateway
 
 ## English
 
-The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. See its companion-host requirement, installation guide and acceptance scope.
+The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Version 0.2.0 uses standard provider APIs without host patches and keeps official Magpie updates. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
 
 ### Overview & key capabilities
 

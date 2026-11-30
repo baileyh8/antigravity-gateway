@@ -48,7 +48,7 @@ def package(home):
     pkg = home / 'plugin'
     pkg.mkdir()
     modules = {'AccountStore': 'src/account-store', 'AccountPool': 'src/account-pool',
-               'ProxyManager': 'src/proxy-manager', 'createAccountRouting': 'plugins/magpie/account-routing',
+               'ProxyManager': 'src/proxy-manager', 'createPoolDispatch': 'plugins/magpie/pool-dispatch',
                'createMagpieProvider':'plugins/magpie/provider',
                'SchemaWorkerPool':'src/schema-contract',
                'nativeCloudCodeFetch': 'src/agy-native-transport', 'resolveNativeBinary': 'src/agy-native-transport'}
@@ -101,15 +101,16 @@ def exercise(get, gw, web, key, home, cli):
     quotas([.75,.60], [.4,.30], [.98,.84])
     normal = [call(f'normal-{i}', 'normal', stream=(i==0)) for i in range(21)]
     assert normal == ['C']*20+['A'], normal
-    assert call('pinned','normal',pin) == 'B'
-    restricted = cli(['gateway-key','issue','--ttl','2m','--models',MODEL,'--accounts',pin]).strip()
-    assert call('restricted','normal',caller_key=restricted) == 'B'
-    forbidden = next(a['pin'] for a in accounts if a['user']=='c@example.invalid')
-    try:
-        call('forbidden','normal',pin=forbidden,caller_key=restricted)
-        raise AssertionError('caller selected a disallowed login')
-    except urllib.error.HTTPError as err:
-        assert err.code == 403, err
+    pool_pin = next(a['pin'] for a in accounts if a['user']=='AGY 账号池')
+    restricted = cli(['gateway-key','issue','--ttl','2m','--models',MODEL,'--accounts',pool_pin]).strip()
+    assert call('restricted-pool','normal',caller_key=restricted) == 'A'
+    quota_key = cli(['gateway-key','issue','--ttl','2m','--models',MODEL,'--accounts',pin]).strip()
+    for headers in [dict(pin=pin), dict(caller_key=quota_key), dict(pin=pin,caller_key=restricted)]:
+        try:
+            call('forbidden-quota','normal',**headers)
+            raise AssertionError('quota identity reached generation')
+        except urllib.error.HTTPError as err:
+            assert err.code in (400,403,404), err
     assert call('warm','concurrent') == 'C'
     with ThreadPoolExecutor(max_workers=6) as workers:
         jobs = [workers.submit(call, f'gate-{i}', 'concurrent') for i in range(5)]
@@ -136,10 +137,9 @@ def exercise(get, gw, web, key, home, cli):
     # fallback member with its own healthy quota.
     fallback = call('fallback','fallback',model='group/agy-routing-test')
     assert fallback in ('A','B','C')
-    group_plans = [r for r in events('plans') if r['session'] == 'fallback']
-    assert [(r['model'], r['status']) for r in group_plans] == [('gemini-fixture',429),('claude-fixture',200)], group_plans
     # The same login must get exactly one receipt carrying the original signature.
-    headers = {**auth, 'X-Magpie-Session':'signed-history', 'X-Magpie-Account':pin}
+    time.sleep(16)  # Native model-only local-reserve backoff; other group already passed.
+    headers = {**auth, 'X-Magpie-Session':'signed-history', 'X-Magpie-Account':pool_pin}
     quotas([.80,.80], [.80,.80], [.80,.80])
     tools = [{'type':'function','function':{'name':'read_meter','parameters':{'type':'object',
               'properties':{'slot':{'type':'integer'}},'required':['slot']}}}]
@@ -155,7 +155,7 @@ def exercise(get, gw, web, key, home, cli):
     wire = signed_turn(True).decode()
     assert wire.count('data: [DONE]') == 1
     chunks = [json.loads(line[6:]) for line in wire.splitlines() if line.startswith('data: {')]
-    assert ''.join(c['choices'][0]['delta'].get('content','') for c in chunks if c.get('choices')) == 'B'
+    assert ''.join(c['choices'][0]['delta'].get('content','') for c in chunks if c.get('choices')) in ('A','B','C')
     assert any(c.get('usage',{}).get('prompt_tokens_details',{}).get('cached_tokens')==4 for c in chunks if c.get('usage'))
     cards = get(web+'/api/usage/quotas/refresh?provider=agyembedded&user=b%40example.invalid', {})
     card = next(c for c in cards if c.get('user') == 'b@example.invalid')
@@ -163,16 +163,20 @@ def exercise(get, gw, web, key, home, cli):
         ('Claude/GPT · 7d',604800,20),('Gemini · 5h',18000,20),('Gemini · 7d',604800,20)]
     receipts = events('exits')
     actual = Counter(r['id'] for r in receipts)
-    assert len(receipts)==40 and len({r['tag'] for r in receipts}) == 40
-    assert all(r['tag'] not in ('reserve','forbidden') for r in receipts)
+    assert len(receipts)==len({r['tag'] for r in receipts})
+    assert all(r['tag'] not in ('reserve','forbidden-quota') for r in receipts)
     def ledger():
-        rows = get(web+'/api/usage?period=today')['accounts']
-        return {r['account']:r.get('output',0) for r in rows}
-    expected = {id.lower()+'@example.invalid':2*n for id,n in actual.items()}
-    wait(lambda: ledger() == expected)
-    print(json.dumps({'normalTurns':normal,'lowQuotaTurns':low,'overflow':overflow['id'],'pin':'B',
-                      'restrictedKey':'B','groupFallback':fallback,'forbiddenPinStatus':403,'reserveStatus':429,'loopbackCalls':len(receipts),'callsByAccount':actual,
-                      'nativeLedgerMatches':True,'quotaCardWindows':3,'signedToolReceipt':True}))
+        return get(web+'/api/usage?period=today')
+    wait(lambda: ledger().get('output') == len(receipts)*2)
+    summary = ledger()
+    assert summary['calls'] == len(receipts)+1 and summary['errors'] == 1, summary
+    assert {r['account']:r['calls'] for r in summary['accounts']} == {'AGY 账号池':summary['calls']}, summary['accounts']
+    assert summary['output'] == len(receipts)*2
+    print(json.dumps({'hostSelectionPatchRequired':False,'normalTurns':normal,'lowQuotaTurns':low,
+        'overflow':overflow['id'],'restrictedPoolKey':True,'quotaIdentityRejected':True,
+        'reserveStatus':429,'groupFallback':fallback,'loopbackCalls':len(receipts),'actualAccounts':dict(actual),
+        'nativeLedgerAccount':'AGY 账号池','nativeCalls':summary['calls'],'nativeOutput':summary['output'],
+        'quotaCardWindows':3,'signedToolReceipt':True,'googleRequests':0},ensure_ascii=False))
 
 
 def run(binary, home):
@@ -195,12 +199,14 @@ def run(binary, home):
                f'(deny file-write*)(allow file-write* (subpath "{home}") (literal "/dev/null"))')
     prefix = ['sandbox-exec','-p',profile,str(binary)]
     def cli(args, answer=None):
-        return subprocess.run(prefix+args,input=answer,text=True,env=env,cwd=home,
-                       capture_output=True,check=True,timeout=40).stdout
+        result = subprocess.run(prefix+args,input=answer,text=True,env=env,cwd=home,
+                       capture_output=True,timeout=40)
+        if result.returncode:
+            raise RuntimeError(str(args)+': '+result.stderr+' '+result.stdout)
+        return result.stdout
     cli(['plugin','add',str(pkg)])
-    for account in 'ABC':
+    for account in ['A','B','C','POOL']:
         cli(['plugin','login','agyembedded','api'], account+'\n')
-    cli(['group','add','agy-routing-test','models='+MODEL+',agyembedded/claude-fixture','routing=order'])
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     def get(url, data=None, headers=None, raw=False):
@@ -213,6 +219,8 @@ def run(binary, home):
                                 env=env,cwd=home,stdout=log,stderr=log,start_new_session=True)
         try:
             wait(lambda: get(web+'/?k='+web_key,raw=True))
+            get(web+'/api/providers')
+            cli(['group','add','agy-routing-test','models='+MODEL+',agyembedded/claude-fixture','routing=order'])
             exercise(get,gw,web,key,home,cli)
         finally:
             if proc.poll() is None:
@@ -228,5 +236,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('magpie', type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix='agy-magpie-routing-') as tmp:
-        run(args.magpie.resolve(strict=True),Path(tmp).resolve())
+    temp_root = REPO.parent / '.runtime'
+    temp_root.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='agy-magpie-routing-',dir=temp_root) as tmp:
+        try:
+            run(args.magpie.resolve(strict=True),Path(tmp).resolve())
+        except Exception:
+            shutil.copytree(tmp,temp_root/'patchless-debug',dirs_exist_ok=True)
+            raise

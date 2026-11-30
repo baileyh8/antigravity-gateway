@@ -8,6 +8,8 @@ const net = require("node:net");
 const { createRuntime } = require("../plugins/magpie/runtime");
 const { startManagement } = require("../plugins/magpie/management");
 const { loginMethods } = require("../plugins/magpie/login");
+const { createMagpieProvider } = require("../plugins/magpie/provider");
+const { poolLogin } = require("../plugins/magpie/pool-identity");
 
 test("installed runtime isolates its store and authenticates management; imported grants retain their binding", async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-plugin-runtime-"));
@@ -91,4 +93,28 @@ test("installed runtime isolates its store and authenticates management; importe
     400,
   );
   assert.equal(runtime.store.list().length, 1);
+
+  // Exercise the real logging/usage wrapper through the same provider fetch
+  // installed by Magpie, while replacing only Google with a synthetic result.
+  runtime.quota.stop();
+  runtime.quota.refreshAccount = async () => {};
+  runtime.pool.updateAccount("fixture", { enabled: true });
+  const entry = runtime.pool.entries.get("fixture");
+  entry.provider.modelCatalog = () => ["gemini-fixture"];
+  runtime.pool.recordModelCatalog(entry, ["gemini-fixture"]);
+  entry.provider.send = async () => ({ text: "OK", toolCalls: [],
+    usage: { input_tokens: 10, output_tokens: 2, cache_read_tokens: 4, total_tokens: 12 } });
+  const provider = createMagpieProvider(async () => runtime, []);
+  const loader = await provider.auth.loader(async () => poolLogin());
+  const reply = await loader.fetch(loader.baseURL + "/chat/completions", {
+    method: "POST", headers: { "content-type": "application/json", "x-magpie-session": "fixture-session" },
+    body: JSON.stringify({ model: "gemini-fixture", messages: [{ role: "user", content: "fixture" }] }),
+  });
+  assert.equal(reply.status, 200);
+  assert.equal((await reply.json()).choices[0].message.content, "OK");
+  await runtime.log.flush();
+  const rows = runtime.log.query({ model: "gemini-fixture" }).items;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].account, "fixture");
+  assert.equal(rows[0].output, 2);
 });

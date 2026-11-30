@@ -1,6 +1,8 @@
 "use strict";
 
-const { accountModels } = require("./account-models");
+const { poolModels } = require("./pool-models");
+const { isPoolLogin, POOL_NAME } = require("./pool-identity");
+const { MAX_CONCURRENCY } = require("../../src/admission-control");
 const { accountUsage } = require("./account-usage");
 const { createChatFetch } = require("./chat-fetch");
 
@@ -22,12 +24,11 @@ function createMagpieProvider(getRuntime, loginMethods) {
     provider: {
       id,
       async models(_provider, { auth, signal }) {
-        if (!auth?.metadata?.routingId) return {};
+        if (!isPoolLogin(auth)) return {};
         const runtime = await getRuntime();
-        const models = await accountModels(
+        const models = await poolModels(
           runtime.pool,
           runtime.proxies,
-          auth,
           signal,
         );
         return Object.fromEntries(
@@ -57,14 +58,10 @@ function createMagpieProvider(getRuntime, loginMethods) {
     },
     auth: {
       provider: id,
+      maxConcurrency: MAX_CONCURRENCY,
       methods: loginMethods,
-      async selectAccount(input) {
-        return (await getRuntime()).routing.selectAccount(input);
-      },
-      async cancelSelection(ticket) {
-        (await getRuntime()).routing.cancelSelection(ticket);
-      },
       async usage(getAuth) {
+        if (isPoolLogin(await getAuth())) return { user: POOL_NAME, windows: [] };
         return accountUsage((await getRuntime()).pool, getAuth);
       },
       async loader(getAuth) {
