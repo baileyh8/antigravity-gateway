@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { hasPrivateUpstreamDetails, publicUpstreamMessage } = require('./agy-upstream-error');
 
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -21,8 +22,8 @@ function errorDetails(error) {
     errorName: String(error.name || ''),
     errorCode: String(error.code || error.cause?.code || ''),
     status: Number(error.status) || 0,
-    message: redactText(error.message || error),
-    details: redactText(error.details || error.cause?.message || '')
+    message: redactText(publicUpstreamMessage(error) || error),
+    details: hasPrivateUpstreamDetails(error) ? '' : redactText(error.details || error.cause?.message || '')
   };
 }
 

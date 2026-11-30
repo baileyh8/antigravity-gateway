@@ -60,7 +60,7 @@ test('typed capacity stops all endpoint/account retries and preserves healthy ac
   const store = new AccountStore({ configDir: directory });
   let posts = 0;
   const budget = new WaitBudget({ limit: 1, timeoutMs: 15 });
-  const pool = new AccountPool({ store, fallbackProvider: {}, capacityWaitBudget: budget, providerFactory: () => {
+  const pool = new AccountPool({ store, fallbackProvider: {}, capacityWaitBudget: budget, now: () => 1_800_000_000_000, providerFactory: () => {
     const provider = new DirectAntigravityProvider({ localAuth: null, accessToken: 'synthetic', projectId: 'fixture',
       maxRetries: 2, retryBaseMs: 1, fetchImpl: async () => {
         posts++;

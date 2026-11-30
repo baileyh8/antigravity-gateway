@@ -1,6 +1,6 @@
 'use strict';
 
-const { isModelCapacityFailure } = require('./agy-upstream-error');
+const { isModelCapacityFailure, publicUpstreamMessage } = require('./agy-upstream-error');
 
 function cooldownSeconds(error) {
   return (error.status === 429 || isModelCapacityFailure(error.status, error.details)) && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0
@@ -35,7 +35,7 @@ function rateLimitFields(error) {
 // Internal error codes remain unchanged for account routing and diagnostics.
 function clientError(error) {
   const code = error.code || 'gateway_error';
-  const message = error.status === 429 && error.upstream429 ? 'Antigravity 上游请求失败。' : error.message || 'Gateway error';
+  const message = publicUpstreamMessage(error) || 'Gateway error';
   const seconds = cooldownSeconds(error);
   const timing = seconds ? { status: error.status, resets_in_seconds: seconds } : {};
   if (code === 'direct_upstream_error' && isModelCapacityFailure(error.status, error.details)) {
@@ -44,9 +44,10 @@ function clientError(error) {
   }
   const rateLimit = rateLimitFields(error);
   const retry = error.rateLimitRetryId ? { retry_id: error.rateLimitRetryId } : {};
-  if (error.status === 429 && code === 'direct_upstream_error' && error.upstream429?.rpcStatus === 'RESOURCE_EXHAUSTED') {
+  if (error.status === 429 && code === 'direct_upstream_error'
+    && (error.upstream429?.rpcStatus === 'RESOURCE_EXHAUSTED' || error.upstream429?.rpcCode === 8)) {
     return { type: 'rate_limit_error', code: 'resource_exhausted', message,
-      gateway_code: code, ...timing, ...rateLimit, ...retry };
+      gateway_code: code, status: 429, ...timing, ...rateLimit, ...retry };
   }
   return { type: seconds && error.status === 429 ? 'rate_limit_error' : code, code, message, ...timing, ...rateLimit, ...retry };
 }

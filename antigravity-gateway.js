@@ -2,6 +2,7 @@
 'use strict';
 
 const { clientError, cooldownSeconds, rateLimitFields } = require('./src/client-error');
+const { hasPrivateUpstreamDetails, publicUpstreamMessage } = require('./src/agy-upstream-error');
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -1402,9 +1403,9 @@ async function requestHandler(req, res) {
       logContext.status = error.status || 500;
       if (error.status === 429) logContext.rateLimit = rateLimitFields(error);
     }
-    const diagnostic = !error.upstream429 && process.env.ANTIGRAVITY_GATEWAY_DEBUG === '1' && error.details ? ` (${error.details})` : '';
-    const message = error.upstream429 ? clientError(error).message : error.message;
-    gatewayError(`[Antigravity Gateway Error] ${message}${diagnostic}`);
+    const diagnostic = !hasPrivateUpstreamDetails(error) && process.env.ANTIGRAVITY_GATEWAY_DEBUG === '1' && error.details
+      ? ` (${error.details})` : '';
+    gatewayError(`[Antigravity Gateway Error] ${publicUpstreamMessage(error)}${diagnostic}`);
     if (!res.headersSent) {
       const retryAfter = cooldownSeconds(error);
       if (retryAfter) res.setHeader('Retry-After', String(retryAfter));

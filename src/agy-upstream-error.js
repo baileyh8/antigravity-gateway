@@ -4,6 +4,30 @@ function upstreamError(body) {
   try { return JSON.parse(String(body || '{}'))?.error; } catch { return null; }
 }
 
+function safeRetryAfter(raw) {
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (/^\d{1,9}(?:\.\d{1,6})?$/.test(value)) return value;
+  if (!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toUTCString() === value ? value : null;
+}
+
+function isDirectUpstream503(error) {
+  return error?.status === 503 && error.code === 'direct_upstream_error';
+}
+
+function hasPrivateUpstreamDetails(error) {
+  return Boolean(error.upstream429 || error.upstream503 || isDirectUpstream503(error));
+}
+
+function publicUpstreamMessage(error) {
+  if ((error?.status === 429 && error.upstream429) || isDirectUpstream503(error)) {
+    return 'Antigravity 上游请求失败。';
+  }
+  return error?.message;
+}
+
 function isModelCapacityFailure(status, body) {
   const error = upstreamError(body);
   return status === 503 && error?.status === 'UNAVAILABLE'
@@ -26,4 +50,5 @@ function selectGenerationFailure(last, capacity) {
     ? capacity : last;
 }
 
-module.exports = { upstreamError, isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure };
+module.exports = { upstreamError, safeRetryAfter, hasPrivateUpstreamDetails, publicUpstreamMessage,
+  isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure };

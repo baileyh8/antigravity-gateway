@@ -6,13 +6,15 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const test = require('node:test');
+const { setTimeout: wait } = require('node:timers/promises');
 
 const info = 'type.googleapis.com/google.rpc.ErrorInfo';
 const providerMessage = 'PRIVATE_PROVIDER_MESSAGE';
 const secondsHint = '75';
 const dateHint = 'Sun, 01 Jan 2040 00:00:00 GMT';
 const models = Object.fromEntries(
-  ['retry', 'sparse', 'invalid', 'embedded', 'race', 'rotate', 'capacity', 'generic'].map(name => [name, 'gemini-fixture-' + name])
+  ['retry', 'sparse', 'invalid', 'wrong-date', 'embedded', 'code8-chat', 'code8-responses',
+    'race', 'rotate', 'capacity', 'capacity-chat', 'generic', 'generic-chat'].map(name => [name, 'gemini-fixture-' + name])
 );
 const evidence = (reason, hint, { httpStatus = 429, rpcCode = 429, rpcStatus = 'RESOURCE_EXHAUSTED' } = {}) => ({
   upstream_http_status: httpStatus,
@@ -35,10 +37,10 @@ function listen(server, t) {
   });
 }
 
-function send(res, status, body, hint) {
-  res.writeHead(status, { 'content-type': 'application/json', ...(hint != null ? { 'Retry-After': hint } : {}),
+function send(res, status, body, hint, stream = false) {
+  res.writeHead(status, { 'content-type': stream ? 'text/event-stream' : 'application/json', ...(hint != null ? { 'Retry-After': hint } : {}),
     'x-private-upstream': 'PRIVATE_HEADER' });
-  res.end(JSON.stringify(body));
+  res.end(stream ? `data: ${JSON.stringify(body)}\n\n` : JSON.stringify(body));
 }
 
 function rpc(code, status, reason) {
@@ -50,6 +52,8 @@ function rpc(code, status, reason) {
 test('direct 429 carries scoped evidence across the real HTTP, pool and generation paths', { timeout: 20_000 }, async t => {
   const calls = [];
   const allCalls = [];
+  let startFirst;
+  const firstStarted = new Promise(resolve => { startFirst = resolve; });
   let startRace;
   const bothStarted = new Promise(resolve => { startRace = resolve; });
   let releaseSecond;
@@ -85,9 +89,17 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
       value.error.details.push({ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', reason: 'RATE_LIMIT_EXCEEDED' });
       return send(res, 429, value, 'Wed, 01 Jan 2030 00:00:00 GMT');
     }
-    if (model === models.embedded) return send(res, 200, { response: rpc(8, 'RESOURCE_EXHAUSTED') }, dateHint);
+    if (model === models['wrong-date']) {
+      const date = new Date(Date.now() + 90_000).toUTCString();
+      return send(res, 429, rpc(8, 'RESOURCE_EXHAUSTED'), (date.startsWith('Mon') ? 'Tue' : 'Mon') + date.slice(3));
+    }
+    if (model === models.embedded) return send(res, 200, { response: rpc(8, 'RESOURCE_EXHAUSTED') }, dateHint, true);
+    if (model === models['code8-chat'] || model === models['code8-responses']) {
+      return send(res, 200, rpc(8, undefined, 'QUOTA_EXHAUSTED'), model === models['code8-chat'] ? '0' : undefined, true);
+    }
     if (model === models.race) {
-      const first = JSON.stringify(body.request.contents).includes('first overlapping request');
+      const first = count === 1;
+      if (first) startFirst();
       if (count === 2) startRace();
       await (first ? bothStarted : secondReleased);
       return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', first ? 'RATE_LIMIT_EXCEEDED' : 'CAPACITY_EXHAUSTED'), secondsHint);
@@ -96,9 +108,10 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
       return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', count === 1 ? 'RATE_LIMIT_EXCEEDED' : 'QUOTA_EXHAUSTED'),
         count === 1 ? secondsHint : '90');
     }
-    if (model === models.capacity) return send(res, 503, { error: { code: 503, status: 'UNAVAILABLE',
-      details: [{ '@type': info, reason: 'MODEL_CAPACITY_EXHAUSTED' }] } }, '2');
-    if (model === models.generic) return send(res, 503, { error: { status: 'UNAVAILABLE', message: 'fixture temporarily unavailable' } });
+    if (model === models.capacity || model === models['capacity-chat']) {
+      return send(res, 503, rpc(503, 'UNAVAILABLE', 'MODEL_CAPACITY_EXHAUSTED'), '2');
+    }
+    if (model === models.generic || model === models['generic-chat']) return send(res, 503, rpc(503, 'UNAVAILABLE'));
     return send(res, 404, {});
   }), t);
 
@@ -154,9 +167,17 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.equal(response.headers.get('x-private-upstream'), null);
     return { response, text, events, error };
   }
-  async function rows(model) {
-    await requestLog.flush();
-    return requestLog.query({ model, size: 50 }).items;
+  async function rows(model, expectedCount) {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if (requestLog) {
+        await requestLog.writing;
+        await requestLog.flush();
+        const persisted = requestLog.query({ model, size: 50 }).items.filter(row => row.model === model);
+        if (persisted.length === expectedCount) return persisted;
+      }
+      await wait(10);
+    }
+    assert.fail(`Expected ${expectedCount} persisted request rows for ${model}`);
   }
   function local(reply, first) {
     assert.equal(reply.response.status, 429);
@@ -191,7 +212,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     local(await post(responseBody(models.retry), { retryId }));
     local(await post(body, { route, retryId: 'f0000000-0000-4000-8000-000000000000' }));
     assert.deepEqual(allCalls.slice(start), [], 'cooldown replies made no upstream calls');
-    const log = await rows(models.retry);
+    const log = await rows(models.retry, 8);
     assert.equal(log.length, 8);
     const initial = log.find(row => row.upstream429Count === 2);
     assert.equal(initial.status, 429);
@@ -220,7 +241,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     const start = allCalls.length;
     local(await post(body, { retryId: reply.error.retry_id }), first);
     assert.deepEqual(allCalls.slice(start), []);
-    const log = await rows(models.sparse);
+    const log = await rows(models.sparse, 2);
     assert.deepEqual(log.find(row => row.upstream429Count === 1).rateLimit, safeFields(reply.error));
     assert.equal(log.find(row => row.upstream429Count === 0).upstreamGenerationAttempts, 0);
   });
@@ -260,17 +281,67 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
       error_source: 'upstream', ...first, first_upstream_429: first,
       local_cooldown_seconds: embedded.error.resets_in_seconds
     });
-    assert.deepEqual((await rows(models.embedded))[0].rateLimit, safeFields(embedded.error));
+    assert.deepEqual((await rows(models.embedded, 1))[0].rateLimit, safeFields(embedded.error));
     const start = allCalls.length;
     local(await post(responseBody(models.invalid), { retryId: embedded.error.retry_id }));
     assert.deepEqual(allCalls.slice(start), []);
   });
 
-  await t.test('concurrent requests on the same account and model keep independent first errors', async () => {
-    const firstBody = responseBody(models.race, 'first overlapping request');
-    const secondBody = responseBody(models.race, 'second overlapping request');
-    const firstResponse = post(firstBody, { session: 'fixture-race-a' });
-    const secondResponse = post(secondBody, { session: 'fixture-race-b' });
+  await t.test('malformed HTTP weekday cannot set the retry or account cooldown', async () => {
+    const model = models['wrong-date'];
+    const body = responseBody(model);
+    const reply = await post(body);
+    assert.equal(reply.response.status, 429);
+    assert.equal(reply.response.headers.get('retry-after'), '60');
+    assert.equal(reply.error.local_cooldown_seconds, 60);
+    assert.equal(reply.error.resets_in_seconds, 60);
+    assert.equal(reply.error.upstream_retry_after, undefined);
+    assert.equal(reply.error.first_upstream_429.upstream_retry_after, undefined);
+    const start = allCalls.length;
+    const later = await post(body, { retryId: reply.error.retry_id });
+    local(later, evidence(undefined, undefined, { rpcCode: 8 }));
+    assert.ok(later.error.local_cooldown_seconds <= 60);
+    assert.deepEqual(allCalls.slice(start), []);
+    const log = (await rows(model, 2)).find(row => row.upstream429Count === 1);
+    assert.equal(log.upstream429.retryAfter, null);
+    assert.equal(log.upstreamFailures[0].retryAfter, null);
+    assert.equal(log.upstreamGenerationAttempts, 1);
+    assert.equal(calls.filter(call => call.model === model).length, 1);
+  });
+
+  for (const [name, route, framing, hint] of [
+    ['code8-chat', 'chat/completions', 'error', '0'],
+    ['code8-responses', 'responses', 'response.failed', undefined]
+  ]) {
+    await t.test(`${route} keeps the HTTP 200 SSE frame and projects a numeric RPC 8`, async () => {
+      const model = models[name];
+      const reply = await post(route === 'responses' ? responseBody(model) : chatBody(model), { route });
+      assert.equal(reply.response.status, 200);
+      assert.equal(reply.response.headers.get('retry-after'), null);
+      assert.equal(reply.events.at(-1).type, framing);
+      assert.equal(reply.error.code, 'resource_exhausted');
+      assert.equal(reply.error.status, 429);
+      const first = evidence('QUOTA_EXHAUSTED', hint, { httpStatus: 200, rpcCode: 8, rpcStatus: null });
+      assert.deepEqual(safeFields(reply.error), {
+        error_source: 'upstream', ...first, first_upstream_429: first, local_cooldown_seconds: 60
+      });
+      const [log] = await rows(model, 1);
+      assert.equal(log.status, 429);
+      assert.equal(log.upstream429Count, 1);
+      assert.equal(log.upstreamGenerationAttempts, 1);
+      assert.equal(log.upstream429.httpStatus, 200);
+      assert.equal(log.upstream429.rpcCode, 8);
+      assert.equal(log.upstream429.rpcStatus, null);
+      assert.deepEqual(log.rateLimit, safeFields(reply.error));
+      assert.equal(calls.filter(call => call.model === model).length, 1);
+    });
+  }
+
+  await t.test('concurrent requests with identical bodies keep independent first errors', async () => {
+    const body = responseBody(models.race);
+    const firstResponse = post(body, { session: 'fixture-race-a' });
+    await firstStarted;
+    const secondResponse = post(body, { session: 'fixture-race-b' });
     const first = await firstResponse.finally(releaseSecond);
     const second = await secondResponse;
     const firstEvidence = evidence('RATE_LIMIT_EXCEEDED', secondsHint);
@@ -278,8 +349,10 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.deepEqual(first.error.first_upstream_429, firstEvidence);
     assert.deepEqual(second.error.first_upstream_429, secondEvidence);
     const start = allCalls.length;
-    local(await post(firstBody, { session: 'fixture-race-a', retryId: first.error.retry_id }));
-    local(await post(secondBody, { session: 'fixture-race-b', retryId: second.error.retry_id }), secondEvidence);
+    local(await post(body, { session: 'fixture-race-a', retryId: first.error.retry_id }));
+    local(await post(body, { session: 'fixture-race-a', retryId: second.error.retry_id }));
+    local(await post(body, { session: 'fixture-race-b' }));
+    local(await post(body, { session: 'fixture-race-b', retryId: second.error.retry_id }), secondEvidence);
     assert.deepEqual(allCalls.slice(start), []);
     assert.equal(calls.filter(call => call.model === models.race).length, 2);
   });
@@ -298,7 +371,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     const start = allCalls.length;
     local(await post(body, { retryId: reply.error.retry_id }));
     assert.deepEqual(allCalls.slice(start), []);
-    const initial = (await rows(models.rotate)).find(row => row.upstream429Count === 2);
+    const initial = (await rows(models.rotate, 2)).find(row => row.upstream429Count === 2);
     assert.equal(initial.upstreamGenerationAttempts, 2);
     assert.equal(initial.upstream429.details[0].reason, 'RATE_LIMIT_EXCEEDED');
     assert.deepEqual(initial.rateLimit, safeFields(reply.error));
@@ -312,6 +385,15 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.equal(capacity.response.headers.get('retry-after'), '2');
     assert.ok(!('error_source' in capacity.error));
     assert.equal(calls.filter(call => call.model === models.capacity).length, 1);
+    const route = 'chat/completions';
+    const chatCapacity = await post(chatBody(models['capacity-chat']), { route });
+    assert.equal(chatCapacity.response.status, 200);
+    assert.equal(chatCapacity.response.headers.get('retry-after'), null);
+    assert.equal(chatCapacity.events.at(-1).type, 'error');
+    assert.equal(chatCapacity.error.code, 'model_capacity_exhausted');
+    assert.equal(chatCapacity.error.upstream_reason, 'MODEL_CAPACITY_EXHAUSTED');
+    assert.equal(chatCapacity.error.resets_in_seconds, 2);
+    assert.equal(calls.filter(call => call.model === models['capacity-chat']).length, 1);
     const body = responseBody(models.generic);
     const generic = await post(body);
     assert.equal(generic.response.status, 503);
@@ -322,6 +404,16 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     local(await post(body));
     assert.deepEqual(allCalls.slice(start), []);
     assert.equal(calls.filter(call => call.model === models.generic).length, 2);
+    const chatGeneric = await post(chatBody(models['generic-chat']), { route });
+    assert.equal(chatGeneric.response.status, 200);
+    assert.equal(chatGeneric.response.headers.get('retry-after'), null);
+    assert.equal(chatGeneric.events.at(-1).type, 'error');
+    assert.equal(chatGeneric.error.code, 'direct_upstream_error');
+    assert.equal(chatGeneric.error.resets_in_seconds, undefined);
+    assert.equal(calls.filter(call => call.model === models['generic-chat']).length, 2);
+    const diagnostics = await Promise.all([rows(models.capacity, 1), rows(models.generic, 2),
+      rows(models['capacity-chat'], 1), rows(models['generic-chat'], 1)]);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /PRIVATE_/);
   });
 
   assert.doesNotMatch(messages.join('\n'), /PRIVATE_PROVIDER_MESSAGE|PRIVATE_METADATA|PRIVATE_REASON|PRIVATE_HEADER/);

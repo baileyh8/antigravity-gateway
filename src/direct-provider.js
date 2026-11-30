@@ -30,7 +30,7 @@ const { nativeSchema } = require('./agy-request-profile');
 const { cleanToolSchema } = require('./legacy-tool-schema');
 const { CAPTURED_MODEL, nativeRetryDecision, nativeRetryDelayMs, retryInfoMs } = require('./agy-retry-policy');
 const { GatewayError, upstreamTermination, validateToolChoice, readThoughtSignature, toolNarrationInstruction } = require('./protocol');
-const { isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure } = require('./agy-upstream-error');
+const { isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure, safeRetryAfter } = require('./agy-upstream-error');
 const { requestContext, observeUpstream429, recordUpstreamFailure, recordConversionSummary } = require('./request-log');
 const { hasToolResultHistory } = require('./tool-history');
 
@@ -64,6 +64,7 @@ class DirectProviderError extends Error {
     this.code = contextExceeded ? 'context_length_exceeded' : code;
     this.status = contextExceeded ? 400 : status;
     this.details = details;
+    if (code === 'direct_upstream_error' && status === 503) this.upstream503 = true;
     if (retryAfterMs > 0) this.retryAfterMs = retryAfterMs;
     if (upstream429) {
       this.upstream429 = upstream429;
@@ -179,13 +180,9 @@ function upstreamErrorMessage(text) {
 }
 
 function retryAfterMs(response, attempt, baseMs) {
-  const raw = String(response?.headers?.get?.('retry-after') || '').trim();
+  const value = safeRetryAfter(response?.headers?.get?.('retry-after'));
   let headerMs = 0;
-  if (/^\d+(?:\.\d+)?$/.test(raw)) headerMs = Number(raw) * 1000;
-  else if (raw) {
-    const at = Date.parse(raw);
-    if (Number.isFinite(at)) headerMs = Math.max(0, at - Date.now());
-  }
+  if (value !== null) headerMs = /^\d/.test(value) ? Number(value) * 1000 : Math.max(0, Date.parse(value) - Date.now());
   if (baseMs === 0) return headerMs;
   const exponential = baseMs * (2 ** attempt);
   const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(baseMs / 3)));
@@ -464,7 +461,12 @@ async function consumeUpstreamValue(value, state, onDelta, onThinkingDelta, resp
     const details = redact(compact({ error: rpcError }));
     const rpcStatuses = { RESOURCE_EXHAUSTED: 429, UNAVAILABLE: 503, UNAUTHENTICATED: 401, PERMISSION_DENIED: 403, INVALID_ARGUMENT: 400 };
     const numeric = Number(rpcError.code);
-    const status = rpcStatuses[rpcError.status] || (numeric >= 400 && numeric <= 599 ? numeric : 502);
+    // gRPC RESOURCE_EXHAUSTED can arrive as numeric code 8 alone in an
+    // accepted stream. Keep the upstream HTTP status as separate evidence.
+    const rpcStatus = typeof rpcError.status === 'string' && Object.hasOwn(rpcStatuses, rpcError.status)
+      ? rpcStatuses[rpcError.status] : null;
+    const status = rpcStatus
+      ?? (rpcError.code === 8 ? 429 : numeric >= 400 && numeric <= 599 ? numeric : 502);
     const rateLimit = status === 429 || rpcError.code === 429 || rpcError.code === 8
       ? observe429?.(response, value) : undefined;
     recordUpstreamFailure(response || { status: 200 }, details);

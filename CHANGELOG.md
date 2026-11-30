@@ -4,6 +4,8 @@
 
 - Chat SSE 和 Responses 保留当次及同账号、同模型首个上游 429 的脱敏证据。错误来源、上游 `Retry-After` 和本地剩余冷却各有独立字段。相同请求可回传网关签发的 `retry_id`，在原冷却仍适用时取得首因。
 - Preserve safe evidence for the current and first upstream 429 on the same account and model in Chat SSE and Responses. The source, upstream `Retry-After`, and local cooldown each have their own field. Clients can replay a gateway-issued `retry_id` on the same request while its original cooldown still applies.
+- 上游 HTTP 200 流内的数字 RPC code 8 按限流投影，保留原 HTTP 状态和 SSE 终止事件。调度与诊断共用 `Retry-After` 校验。普通及容量 503 的对客消息与调试日志省略上游原文。
+- Project numeric RPC code 8 as rate limiting within an upstream HTTP 200 stream while preserving the existing HTTP status and SSE terminal events. Scheduling and diagnostics share `Retry-After` validation. Ordinary and capacity 503 responses and debug logs omit upstream error text.
 
 ## 1.7.1-bailey.51 - 2026-11-27
 

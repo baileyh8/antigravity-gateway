@@ -6,6 +6,7 @@ const path = require('node:path');
 const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
 const { reverseLines, forwardLines } = require('./log-reader');
 const { resolveClientIp } = require('./client-ip');
+const { safeRetryAfter } = require('./agy-upstream-error');
 const { pipeline } = require('node:stream/promises');
 const { AsyncLocalStorage } = require('node:async_hooks');
 
@@ -35,15 +36,6 @@ const UPSTREAM_429_DETAIL_TYPES = new Map([
   ['type.googleapis.com/google.rpc.RetryInfo', 'RetryInfo'],
   ['type.googleapis.com/google.rpc.QuotaFailure', 'QuotaFailure']
 ]);
-
-function safeRetryAfter(raw) {
-  if (typeof raw !== 'string') return null;
-  const value = raw.trim();
-  if (/^\d{1,9}(?:\.\d{1,6})?$/.test(value)) return value;
-  if (!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) return null;
-  const time = Date.parse(value);
-  return Number.isFinite(time) && new Date(time).toUTCString() === value ? value : null;
-}
 
 function safeUpstream429(response, body) {
   let parsed = body;

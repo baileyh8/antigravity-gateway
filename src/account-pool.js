@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { isConversionError } = require('./conversion-errors');
-const { isUnspecifiedResourceExhaustion, isModelCapacityFailure } = require('./agy-upstream-error');
+const { isUnspecifiedResourceExhaustion, isModelCapacityFailure, publicUpstreamMessage } = require('./agy-upstream-error');
 const { executionSlots, waitBudget } = require('./admission-control');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -393,7 +393,7 @@ class AccountPool {
       since: new Date(this.now()).toISOString(),
       accountFingerprint: accountFingerprint(entry.account),
       grantGeneration: entry.grantGeneration,
-      lastError: String(error?.message || error || '').slice(0, 1000)
+      lastError: String(publicUpstreamMessage(error) || error || '').slice(0, 1000)
     };
     entry.healthState = record.state;
     entry.healthReason = record.reason;
@@ -415,7 +415,7 @@ class AccountPool {
   observeAccountFailure(entry, error, context = {}) {
     if (!this.isCurrentEntry(entry) || errorCategory(error) !== 'account') return false;
     entry.lastFailureAt = new Date(this.now()).toISOString();
-    entry.lastError = String(error?.message || error || '');
+    entry.lastError = String(publicUpstreamMessage(error) || error || '');
     this.markAccountIssue(entry, error, context);
     return true;
   }
@@ -884,7 +884,7 @@ class AccountPool {
           throw error;
         }
         entry.lastFailureAt = new Date(this.now()).toISOString();
-        entry.lastError = error.status === 429 && error.upstream429 ? 'Antigravity 上游请求失败。' : String(error.message || error);
+        entry.lastError = String(publicUpstreamMessage(error) || error);
         if (category === 'request') throw error;
         if (category === 'quota') {
           lastCooldown = { until: this.now() + Math.max(retryDelay(error.details || error.message), Number(error.retryAfterMs) || 0) };
