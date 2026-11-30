@@ -1163,6 +1163,8 @@ async function handleResponses(payload, req, res, signal) {
   } finally { stopHeartbeat?.(); }
   SESSION_MANAGER.bindToolCalls(identity, result.toolCalls);
   const body = responsesResponse(normalized.model || model, result, responseId);
+  const pendingToolCalls = new Map(normalized.pendingToolCalls);
+  for (const call of result.toolCalls) pendingToolCalls.set(call.id, call.kind === 'custom' ? 'custom' : 'function');
   const stored = SESSION_MANAGER.bindResponse(responseId, req, {
     sessionId,
     ...(identity.anonymousTask ? { anonymousTask: true } : {}),
@@ -1170,6 +1172,8 @@ async function handleResponses(payload, req, res, signal) {
     system: normalized.system,
     instructions: normalized.instructions,
     instructionMessages: normalized.instructionMessages || [],
+    instructionPrefixLength: normalized.instructionPrefixLength,
+    pendingToolCalls: [...pendingToolCalls],
     messages: [...normalized.messages, {
       role: 'assistant',
       text: result.text || '',

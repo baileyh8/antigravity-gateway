@@ -5,6 +5,7 @@ const { deliveryText, imageArtifact, imageArtifacts } = require('./artifacts');
 const { mediaPartFromBlock, mediaParts } = require('./multimedia');
 const { compileSchema, validateSchema, compileSchemaAsync, validateSchemaAsync } = require('./schema-contract');
 const { runSync, runAsync } = require('./schema-steps');
+const { hasToolResultHistory, pendingToolCallsFromHistory } = require('./tool-history');
 const { anthropicSystemBlockEvidence } = require('./client-identity');
 const { IMAGE_TOOL_NAME: NATIVE_IMAGE_TOOL_NAME, IMAGE_SERVICE_INSTRUCTIONS: NATIVE_IMAGE_TOOL_INSTRUCTION,
   createNativeImageTool } = require('./agy-model-service-tools');
@@ -80,6 +81,24 @@ function toolResultPart(id, content, name, isError = false, media = [], referenc
   };
 }
 
+function recordResponseReceipt(receipts, id, kind) {
+  if (!receipts) return;
+  if (typeof id !== 'string' || !id.trim()) {
+    throw new GatewayError('工具回执必须提供非空字符串 call_id。', { code: 'invalid_tool_result', status: 400 });
+  }
+  receipts.push({ id, kind });
+}
+
+function toolOutputPart(item, protocol, receipts) {
+  const kind = item.type === 'custom_tool_call_output' ? 'custom'
+    : item.type === 'computer_call_output' ? 'computer' : 'function';
+  recordResponseReceipt(receipts, item.call_id, kind);
+  const nested = internalPartsFromContent(item.output, protocol, { toolReceipt: true });
+  return toolResultPart(item.call_id, toolResultContent(item.output, protocol), '', item.is_error === true || item.isError === true,
+    nested.filter(part => part.type === 'media'), nested.filter(part => part.type === 'tool_reference').map(part => part.name),
+    toolResultSegments(item.output, protocol));
+}
+
 function toolResultSegments(content, protocol) {
   const blocks = Array.isArray(content) ? content : [content];
   return blocks.filter(block => !mediaPartFromBlock(block, protocol)).map(block => {
@@ -131,7 +150,7 @@ function refusalText(block) {
   return block.refusal;
 }
 
-function internalPartsFromContent(content, protocol, { toolReceipt = false } = {}) {
+function internalPartsFromContent(content, protocol, { toolReceipt = false, responseReceipts } = {}) {
   if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
   if (content == null) return [];
   if (!Array.isArray(content) && !toolReceipt) assertContentBlock(content, protocol);
@@ -167,6 +186,7 @@ function internalPartsFromContent(content, protocol, { toolReceipt = false } = {
       parts.push(toolCallPart(block.id, block.name, block.input, readThoughtSignature(block) || pendingSignature));
       pendingSignature = '';
     } else if (block.type === 'tool_result') {
+      recordResponseReceipt(responseReceipts, block.tool_use_id, 'function');
       const nested = internalPartsFromContent(block.content, protocol, { toolReceipt: true });
       parts.push(toolResultPart(block.tool_use_id, toolResultContent(block.content, protocol), block.name, block.is_error === true,
         nested.filter(part => part.type === 'media'), nested.filter(part => part.type === 'tool_reference').map(part => part.name),
@@ -177,14 +197,11 @@ function internalPartsFromContent(content, protocol, { toolReceipt = false } = {
       parts.push(toolCallPart(block.call_id || block.id, protocol === 'responses' ? responseToolKey(block.name, block.namespace) : block.name,
         parseJsonValue(block.arguments), readThoughtSignature(block)));
     } else if (block.type === 'function_call_output' || block.type === 'computer_call_output') {
-      const nested = internalPartsFromContent(block.output, protocol, { toolReceipt: true });
-      parts.push(toolResultPart(block.call_id, toolResultContent(block.output, protocol), '', block.is_error === true || block.isError === true,
-        nested.filter(part => part.type === 'media'), nested.filter(part => part.type === 'tool_reference').map(part => part.name),
-        toolResultSegments(block.output, protocol)));
+      parts.push(toolOutputPart(block, protocol, responseReceipts));
     } else if (block.text != null) {
       parts.push({ type: 'text', text: String(block.text) });
     } else if (block.content != null) {
-      parts.push(...internalPartsFromContent(block.content, protocol, { toolReceipt }));
+      parts.push(...internalPartsFromContent(block.content, protocol, { toolReceipt, responseReceipts }));
     } else if (!toolReceipt) unsupportedContent();
   }
   return parts;
@@ -588,6 +605,54 @@ function* normalizeChatSteps(payload, compiler = compileSchema) {
   };
 }
 
+function replayedResponseInstructions(history, historyPrefixLength, incoming, leadingCount) {
+  if (!history.length || !leadingCount) return 0;
+  const prefix = history.slice(0, historyPrefixLength);
+  const same = (a, b) => a.role === b.role && a.text === b.text && a.id === b.id;
+  if (prefix.length && prefix.length <= leadingCount && prefix.every((item, index) => same(item, incoming[index]))) {
+    return prefix.length;
+  }
+  // An item ID can establish provenance for a partial replay. Only remove an
+  // ordered run at the start, so moving an instruction past another survives.
+  const positions = new Map();
+  history.forEach((item, index) => { if (item.id) positions.set(item.id, index); });
+  let count = 0, last = -1;
+  for (let index = 0; index < leadingCount; index++) {
+    const item = incoming[index];
+    const position = positions.get(item.id);
+    if (position === undefined || !same(history[position], item)) continue;
+    if (index !== count || position <= last) return 0;
+    last = position;
+    count++;
+  }
+  return count;
+}
+
+function pendingResponseToolCalls(previous, messages, receipts) {
+  // Each response is a branch snapshot. Consuming a receipt only affects the
+  // child snapshot that is stored after a successful provider turn.
+  const pending = new Map(previous.pendingToolCalls ?? pendingToolCallsFromHistory(previous.messages));
+  const seen = new Set();
+  for (const { id, kind } of receipts) {
+    if (seen.has(id)) {
+      throw new GatewayError('同一个请求中不得重复提交同一调用的工具回执。', { code: 'duplicate_tool_result', status: 400 });
+    }
+    if (!pending.has(id)) {
+      throw new GatewayError('工具回执未对应引用响应历史中待完成的调用。', { code: 'tool_result_not_pending', status: 400 });
+    }
+    if (pending.get(id) !== kind) {
+      throw new GatewayError('工具回执类型与引用响应中的调用类型不匹配。', { code: 'tool_result_type_mismatch', status: 400 });
+    }
+    seen.add(id);
+  }
+  if (seen.size && !hasToolResultHistory({ messages: messages.map(message => message.role === 'tool'
+    ? { ...message, role: 'user' } : message) }, [...seen])) {
+    throw new GatewayError('工具回执必须对应历史中唯一且匹配的先前调用。', { code: 'invalid_tool_history', status: 400 });
+  }
+  for (const id of seen) pending.delete(id);
+  return [...pending];
+}
+
 function* normalizeResponsesSteps(payload, previousTranscript, compiler = compileSchema) {
   if (payload.parallel_tool_calls != null && typeof payload.parallel_tool_calls !== 'boolean') {
     throw new GatewayError('parallel_tool_calls 必须是布尔值。', { code: 'invalid_request_error', status: 400 });
@@ -601,6 +666,7 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
   // Responses does not inherit the previous top-level instructions. Actual
   // system/developer input messages are history and keep their provenance.
   const instructionMessages = (previousTranscript?.instructionMessages || []).map(item => ({ ...item }));
+  const historyPrefixLength = previousTranscript?.instructionPrefixLength ?? instructionMessages.length;
   const instructions = typeof payload.instructions === 'string' ? payload.instructions : '';
   // Developer/system messages are instructions in Responses too, not user
   // turns. Promote legacy stored instruction messages at the same boundary.
@@ -612,7 +678,10 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
   }
   const input = typeof payload.input === 'string' ? [{ role: 'user', content: payload.input }] : (payload.input || []);
   if (!Array.isArray(input)) throw new GatewayError('Responses input 必须是文本或输入项数组。', { code: 'unsupported_input_item', status: 400 });
-  for (const item of input) {
+  const incomingInstructions = [];
+  const responseReceipts = previousTranscript ? [] : undefined;
+  let leadingCount = 0;
+  for (const [index, item] of input.entries()) {
     // Opaque provider reasoning is not user task content and cannot supply
     // trusted Google signatures; native history restores its own provenance.
     if (item?.type === 'reasoning') continue;
@@ -623,7 +692,9 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
     if (typeof item === 'string') messages.push({ role: 'user', text: item });
     else if (topLevelMedia) messages.push({ role: 'user', text: '', parts: [topLevelMedia] });
     else if (['system', 'developer'].includes(item?.role)) {
-      instructionMessages.push({ role: item.role, text: textFromContent(item.content, 'responses') });
+      incomingInstructions.push({ role: item.role, text: textFromContent(item.content, 'responses'),
+        ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}) });
+      if (index === leadingCount) leadingCount++;
     }
     else if (item?.type === 'compaction') {
       const summary = typeof item.summary === 'string' && item.summary.trim()
@@ -645,17 +716,14 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
     else if (item?.type === 'message' || item?.role) messages.push({
       role: item.role || 'user',
       text: textFromContent(item.content, 'responses'),
-      parts: internalPartsFromContent(item.content, 'responses')
+      parts: internalPartsFromContent(item.content, 'responses', { responseReceipts })
     });
     else if (item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output' || item?.type === 'computer_call_output') {
-      const output = toolResultContent(item.output, 'responses');
-      const nested = internalPartsFromContent(item.output, 'responses', { toolReceipt: true });
+      const part = toolOutputPart(item, 'responses', responseReceipts);
       messages.push({
         role: 'user',
-        text: `[CLIENT_TOOL_RESULT id=${item.call_id || ''}]\n${output}`,
-        parts: [toolResultPart(item.call_id, output, '', item.is_error === true || item.isError === true,
-          nested.filter(part => part.type === 'media'), nested.filter(part => part.type === 'tool_reference').map(part => part.name),
-          toolResultSegments(item.output, 'responses'))]
+        text: `[CLIENT_TOOL_RESULT id=${item.call_id || ''}]\n${part.content}`,
+        parts: [part]
       });
     } else if (item?.type === 'function_call' || item?.type === 'custom_tool_call') {
       const id = item.call_id || item.id || '';
@@ -672,10 +740,15 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
       throw new GatewayError('Responses 输入项没有可转换的消息、媒体或客户端工具内容。', { code: 'unsupported_input_item', status: 400 });
     }
   }
+  const replayed = replayedResponseInstructions(instructionMessages, historyPrefixLength, incomingInstructions, leadingCount);
+  const instructionPrefixLength = historyPrefixLength === instructionMessages.length
+    ? historyPrefixLength + leadingCount - replayed : historyPrefixLength;
+  instructionMessages.push(...incomingInstructions.slice(replayed));
   return {
     protocol: 'responses', model: payload.model,
     system: [instructions, ...instructionMessages.map(item => item.text)].filter(Boolean).join('\n\n'),
-    instructions, instructionMessages, messages,
+    instructions, instructionMessages, instructionPrefixLength, messages,
+    ...(previousTranscript ? { pendingToolCalls: pendingResponseToolCalls(previousTranscript, messages, responseReceipts) } : {}),
     tools, toolChoice,
     ...(typeof payload.parallel_tool_calls === 'boolean' ? { parallelToolCalls: payload.parallel_tool_calls } : {}),
     generationConfig: generationConfigFrom(payload),

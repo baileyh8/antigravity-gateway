@@ -33,4 +33,17 @@ function hasToolResultHistory(normalized, ids = trailingToolResultIds(normalized
   return received.size === wanted.size;
 }
 
-module.exports = { trailingToolResultIds, hasToolResultHistory };
+// Older Responses snapshots store the transcript without pending metadata.
+function pendingToolCallsFromHistory(messages) {
+  const pending = new Map();
+  for (const message of messages) {
+    for (const part of message.parts || []) {
+      if (part?.type === 'tool_call' && message.role === 'assistant' && part.id && part.name) {
+        pending.set(part.id, part.kind === 'custom' ? 'custom' : 'function');
+      } else if (part?.type === 'tool_result') pending.delete(part.id);
+    }
+  }
+  return pending;
+}
+
+module.exports = { trailingToolResultIds, hasToolResultHistory, pendingToolCallsFromHistory };
