@@ -1,7 +1,7 @@
 'use strict';
 
 const { affinityActive, modelGroup, SESSION_CAPACITY, AFFINITY_MAX_TURNS } = require('./account-scheduling');
-const GROUPS = ['gemini', 'claude-gpt', 'argon', 'unknown', 'gemini-robin'];
+const GROUPS = ['gemini', 'claude-gpt', 'unknown', 'gemini-robin'];
 const groupKey = (model, provider) => provider === 'robin' ? 'gemini-robin' : modelGroup(model);
 const turns = value => Number.isSafeInteger(value) && value > 0 ? Math.min(value, AFFINITY_MAX_TURNS) : 0;
 
@@ -12,7 +12,7 @@ function cleanBinding(value) {
 
 // Old files contain only accountId/at. Keep that account as a seed for a group
 // without a binding; never inherit another group's successful-request count.
-function normalizeAffinity(value) {
+function normalizeAffinity(value, now = Date.now()) {
   const root = cleanBinding(value);
   if (!root) return null;
   if (value.groups) {
@@ -20,6 +20,17 @@ function normalizeAffinity(value) {
     for (const group of GROUPS) {
       const binding = cleanBinding(value.groups[group]);
       if (binding) root.groups[group] = binding;
+    }
+    // Merge live pre-upgrade budgets without extending their original TTL.
+    const legacy = cleanBinding(value.groups.argon);
+    if (affinityActive(legacy, now)) {
+      const gemini = root.groups.gemini;
+      if (affinityActive(gemini, now) && gemini.accountId === legacy.accountId) {
+        gemini.turns = turns(gemini.turns + legacy.turns);
+        gemini.at = Math.min(gemini.at, legacy.at);
+      } else if (!gemini || legacy.at > gemini.at || (legacy.at === gemini.at && legacy.accountId === root.accountId)) {
+        root.groups.gemini = legacy;
+      }
     }
   }
   return root;

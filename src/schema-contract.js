@@ -40,7 +40,8 @@ function serialize(value, limit, label) {
 }
 
 class SchemaWorkerPool {
-  constructor(limits = {}) {
+  constructor(limits = {}, workerFile = path.join(__dirname, 'schema-worker.js')) {
+    this.workerFile = workerFile;
     this.limits = { ...DEFAULT_LIMITS, ...limits };
     for (const [key, value] of Object.entries(this.limits)) if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`Invalid schema worker limit: ${key}`);
     this.slots = []; this.queue = []; this.queuedBytes = 0; this.closed = false;
@@ -97,7 +98,7 @@ class SchemaWorkerPool {
     }
   }
   spawn() {
-    const worker = new Worker(path.join(__dirname, 'schema-worker.js'), {
+    const worker = new Worker(this.workerFile, {
       resourceLimits: { maxOldGenerationSizeMb: this.limits.memoryMb, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 }
     });
     const slot = { worker, ready: false, job: null, retired: false };

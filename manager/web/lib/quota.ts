@@ -1,6 +1,9 @@
+import { currentQuotaGroups, quotaGroupKind } from '../../../src/quota-groups';
 import type { Account, QuotaBucket, QuotaGroup } from './types';
 
-export type QuotaKind = 'gemini' | 'claude' | 'argon' | 'other';
+export { currentQuotaGroups };
+
+export type QuotaKind = 'gemini' | 'claude' | 'other';
 
 export type QuotaCell = {
   key: string;
@@ -14,29 +17,19 @@ export type QuotaCell = {
 
 export const QUOTA_KINDS: Array<{ kind: QuotaKind; label: string }> = [
   { kind: 'gemini', label: 'Gemini' },
-  { kind: 'claude', label: 'Claude / GPT' },
-  { kind: 'argon', label: 'Argon' }
+  { kind: 'claude', label: 'Claude / GPT' }
 ];
 
 export function quotaKind(group: QuotaGroup): QuotaKind {
-  // Group identity owns the bucket. Descriptions list member models, which
-  // can include Argon inside a shared Gemini bucket after a plan upgrade.
-  const id = String(group.id || '').trim().toLowerCase();
-  if (id === 'gemini' || id === 'gemini-robin') return 'gemini';
-  if (['3p', 'claude', 'gpt', 'claude-gpt', 'claude_gpt'].includes(id)) return 'claude';
-  if (id === 'argon' || id === 'gemini-argon') return 'argon';
-  const name = String(group.displayName || '').toLowerCase();
-  if (name.includes('argon')) return 'argon';
-  if (name.includes('claude') || name.includes('gpt')) return 'claude';
-  if (name.includes('gemini')) return 'gemini';
-  return 'other';
+  const kind = quotaGroupKind(group);
+  if (kind === 'gemini' || kind === 'gemini-robin') return 'gemini';
+  return kind === 'claude-gpt' ? 'claude' : 'other';
 }
 
 export function quotaGroupLabel(group: QuotaGroup): string {
   const kind = quotaKind(group);
   if (kind === 'gemini') return 'Gemini';
   if (kind === 'claude') return 'Claude / GPT';
-  if (kind === 'argon') return 'Argon';
   return group.displayName || '其他';
 }
 
@@ -59,7 +52,7 @@ export function quotaBucketLabel(bucket: QuotaBucket): string {
 }
 
 export function quotaCells(account: Account): QuotaCell[] {
-  const groups = account.quota?.groups || [];
+  const groups = currentQuotaGroups(account.quota?.groups);
   return groups.flatMap((group) => (group.buckets || []).map((bucket) => ({
     key: `${group.id}-${bucket.id}`,
     kind: quotaKind(group),
@@ -87,8 +80,7 @@ export function quotaMatrix(account: Account) {
     gemini5h: pick('gemini', '5h'),
     geminiWeek: pick('gemini', 'weekly'),
     claude5h: pick('claude', '5h'),
-    claudeWeek: pick('claude', 'weekly'),
-    argonWeek: pick('argon', 'weekly')
+    claudeWeek: pick('claude', 'weekly')
   };
 }
 

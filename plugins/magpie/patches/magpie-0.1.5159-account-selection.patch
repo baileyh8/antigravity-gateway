@@ -1,0 +1,218 @@
+diff --git a/internal/gateway/gateway.go b/internal/gateway/gateway.go
+--- a/internal/gateway/gateway.go
++++ b/internal/gateway/gateway.go
+@@ -4175,6 +4175,13 @@
+ 	var nearInKey time.Duration     // the key's slot waited for before an account's turn near its cap
+ 	// onWay takes back a turn counted out on its account from its
+ 	// near-cap check (lanes.plan) once its lane counts it, or it leaves
++	var cancelSelection func()
++	selectionBase := r.Context()
++	defer func() {
++		if cancelSelection != nil {
++			cancelSelection()
++		}
++	}()
+ 	var onWay func()
+ 	defer func() {
+ 		if onWay != nil {
+@@ -4182,6 +4189,11 @@
+ 		}
+ 	}()
+ 	for i := 0; i < len(cands); i++ {
++		if cancelSelection != nil {
++			cancelSelection()
++			cancelSelection = nil
++			r = r.WithContext(selectionBase)
++		}
+ 		if failedRow != nil {
+ 			failedRow()
+ 			failedRow = nil
+@@ -4233,6 +4245,42 @@
+ 				// vendor named: none is asked, and the agent is told so at
+ 				// once (#1772; hsjzg58958 on X)
+ 				cands = cands[:i+1]
++			}
++		}
++		if c.p.SelectionLogin() != "" {
++			// Only same-member candidates already admitted by the host may be considered.
++			locked := pin != "" || checkpoint != nil || aff.Why == "strict" || leadAccount != "" || handed.release != nil
++			chosen, answer := s.pickPluginAccount(r, cands[i:], locked)
++			if chosen < 0 {
++				// A rejected local booking sent no vendor request. Keep the next
++				// configured member eligible without resting any login.
++				if !locked && !c.p.PassesErrors() && r.Context().Err() == nil {
++					next := i + 1
++					for next < len(cands) && sameSelectionTarget(c, cands[next]) {
++						next++
++					}
++					if next < len(cands) {
++						skipped = append(skipped, c.label()+": "+answer.Code)
++						i = next - 1
++						continue
++					}
++				}
++				call.Status, call.Error = answer.Status, answer.Code
++				if answer.RetryAfter > 0 {
++					w.Header().Set("Retry-After", strconv.Itoa(answer.RetryAfter))
++				}
++				failTo(w, kept, from, call.Status, call.Error)
++				break
++			}
++			cands = slices.Clone(cands)
++			cands[i], cands[i+chosen] = cands[i+chosen], cands[i]
++			c = cands[i]
++			id, login, ticket := c.p.PluginProvider(), c.p.SelectionLogin(), answer.Ticket
++			r = r.WithContext(provider.WithAccountTicket(selectionBase, id, login, ticket))
++			cancelSelection = func() {
++				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++				defer cancel()
++				_ = plugin.Call(ctx, "cancelSelection", map[string]string{"provider": id, "ticket": ticket}, nil)
+ 			}
+ 		}
+ 		if by := accountSkipped(r.Context(), c.p, c.model); by != "" {
+diff --git a/internal/gateway/plugin_selection.go b/internal/gateway/plugin_selection.go
+new file mode 100644
+--- /dev/null
++++ b/internal/gateway/plugin_selection.go
+@@ -0,0 +1,54 @@
++package gateway
++
++import (
++	"context"
++	"net/http"
++	"time"
++
++	"github.com/yetone/magpie/internal/access"
++	"github.com/yetone/magpie/internal/plugin"
++)
++
++type pluginSelection struct {
++	Index      *int   `json:"index"`
++	Ticket     string `json:"ticket"`
++	Status     int    `json:"status"`
++	Code       string `json:"code"`
++	RetryAfter int    `json:"retryAfter"`
++}
++
++// A route group's next member, changed model or effort is a separate choice.
++func sameSelectionTarget(a, b candidate) bool {
++	return a.p.ID == b.p.ID && a.model == b.model && a.member == b.member && a.place == b.place && a.effort == b.effort && b.p.SelectionLogin() != ""
++}
++
++func (s *Server) pickPluginAccount(r *http.Request, cs []candidate, locked bool) (int, pluginSelection) {
++	first := cs[0]
++	keys := []string{first.p.SelectionLogin()}
++	indices := []int{0}
++	for j := 1; !locked && j < len(cs); j++ {
++		c := cs[j]
++		if !sameSelectionTarget(first, c) {
++			break
++		}
++		if _, resting := restedUntil(c); resting || c.off || c.capped != nil || c.reserve > 0 || !s.ready(c) {
++			continue
++		}
++		keys = append(keys, c.p.SelectionLogin())
++		indices = append(indices, j)
++	}
++	session, _ := pluginSessionOf(r.Context(), r.Header, nil)
++	ctx, cancel := context.WithTimeout(r.Context(), 32*time.Second)
++	defer cancel()
++	var answer pluginSelection
++	err := plugin.Call(ctx, "selectAccount", map[string]any{"provider": first.p.PluginProvider(), "accounts": keys, "model": first.model, "session": session, "scope": access.Caller(r.Context()).KeyID}, &answer)
++	if err == nil && answer.Index != nil && *answer.Index >= 0 && *answer.Index < len(indices) && len(answer.Ticket) > 0 && len(answer.Ticket) <= 128 && answer.Status == 0 {
++		return indices[*answer.Index], answer
++	}
++	isHold := answer.Status == 429 && (answer.Code == "quota_reserve_reached" || answer.Code == "queue_timeout" || answer.Code == "gateway_busy")
++	isCapacity := answer.Status == 503 && answer.Code == "model_capacity_exhausted"
++	if err == nil && (isHold || isCapacity) && answer.RetryAfter >= 0 && answer.RetryAfter <= 86_400 {
++		return -1, answer
++	}
++	return -1, pluginSelection{Status: 503, Code: "plugin account selection unavailable"}
++}
+diff --git a/internal/plugin/host.js b/internal/plugin/host.js
+--- a/internal/plugin/host.js
++++ b/internal/plugin/host.js
+@@ -765,7 +765,7 @@
+ // agent the request came from (CallerAgentHeader and the two beside it):
+ // for the plugin to read, never for its vendor, so a plugin that sends on
+ // the headers it was given sends them nowhere.
+-const MAGPIE_ONLY = ["x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-effort", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via"]
++const MAGPIE_ONLY = ["x-magpie-account-ticket", "x-magpie-work-dir", "x-magpie-work-git", "x-magpie-fallback", "x-magpie-session", "x-magpie-subagent", "x-magpie-effort", "x-magpie-caller-agent", "x-magpie-caller-name", "x-magpie-caller-via"]
+
+ function unsaid(input, init) {
+   if (input instanceof Request && MAGPIE_ONLY.some((k) => input.headers.has(k))) {
+@@ -2774,6 +2774,7 @@
+     // installs with the plugin's own installer when it isn't there
+     ...cliOf(a.auth),
+     icon: iconOf(a),
++    selectAccount: typeof a.auth.selectAccount === "function" && typeof a.auth.cancelSelection === "function",
+     usage: typeof a.auth.usage === "function",
+     checkin: typeof a.auth.checkin === "function",
+     calls: typeof a.auth.calls === "function",
+@@ -3884,6 +3885,16 @@
+   cliInstalled,
+   installCli,
+   load,
++  async selectAccount({provider, accounts, model, session, scope}, signal) {
++    const auth = auths().get(provider)?.auth
++    const stored = readAuth()
++    const ids = accounts.map(key => providerOf(key) === provider ? stored[key]?.metadata?.routingId : null)
++    return auth.selectAccount({accounts: ids, model, session, scope, signal})
++  },
++  async cancelSelection({provider, ticket}) {
++    await auths().get(provider)?.auth?.cancelSelection?.(ticket)
++    return {}
++  },
+   usage,
+   checkin,
+   calls,
+diff --git a/internal/plugin/providers.go b/internal/plugin/providers.go
+--- a/internal/plugin/providers.go
++++ b/internal/plugin/providers.go
+@@ -162,7 +162,8 @@
+ 	// an https URL or a data:image URI (internal/provider keeps it)
+ 	Icon string `json:"icon,omitempty"`
+ 	// Usage says the plugin tells each account's allowance (auth.usage)
+-	Usage bool `json:"usage"`
++	Usage         bool `json:"usage"`
++	SelectAccount bool `json:"selectAccount,omitempty"`
+ 	// Checkin says the plugin presses its vendor's daily check-in for each
+ 	// account (auth.checkin)
+ 	Checkin bool `json:"checkin,omitempty"`
+diff --git a/internal/provider/plugins.go b/internal/provider/plugins.go
+--- a/internal/provider/plugins.go
++++ b/internal/provider/plugins.go
+@@ -201,6 +201,21 @@
+ 	return p.Account.plugin.ID
+ }
+
++// SelectionLogin identifies a plugin login only when both selection hooks are present.
++func (p Provider) SelectionLogin() string {
++	if p.IsPlugin() && p.Account.plugin.SelectAccount {
++		return p.Account.pluginKey
++	}
++	return ""
++}
++
++type selectionKey struct{}
++type accountTicket struct{ provider, login, ticket string }
++
++func WithAccountTicket(ctx context.Context, provider, login, ticket string) context.Context {
++	return context.WithValue(ctx, selectionKey{}, accountTicket{provider, login, ticket})
++}
++
+ // OpenAIBase is where p takes the OpenAI-shaped requests that are no chat
+ // (embeddings, rerank, speech, transcriptions): its Chat base, and a
+ // plugin's fetch under plugin://<id>/v1 whatever API its chat models are
+@@ -836,6 +851,11 @@
+ 	}
+ 	if e, _ := ctx.Value(effortKey{}).(string); e != "" {
+ 		h[strings.ToLower(EffortHeader)] = e
++	}
++	// Never accept an agent's selection ticket or pass it to a different login.
++	delete(h, "x-magpie-account-ticket")
++	if t, ok := ctx.Value(selectionKey{}).(accountTicket); ok && t.provider == pp.ID && t.login == account {
++		h["x-magpie-account-ticket"] = t.ticket
+ 	}
+ 	resp, err := plugin.Fetch(ctx, plugin.FetchRequest{
+ 		Provider: pp.ID, Account: account, Model: api, NPM: m.NPM, URL: url, Method: req.Method,

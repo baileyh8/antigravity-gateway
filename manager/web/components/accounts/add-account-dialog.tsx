@@ -16,7 +16,6 @@ export function AddAccountDialog({
   onClose: () => void;
   onAdded: (message: string) => void;
 }) {
-  const [provider, setProvider] = useState<'cloudcode' | 'robin'>('cloudcode');
   const [proxyId, setProxyId] = useState('');
   const [flow, setFlow] = useState<OAuthStatus | null>(null);
   const [callback, setCallback] = useState('');
@@ -48,15 +47,11 @@ export function AddAccountDialog({
 
   async function start() {
     setError('');
-    if (provider === 'robin' && !proxyId) {
-      setError('Gemini App 授权必须选择出口代理。');
-      return;
-    }
     setStarting(true);
     try {
       const next = await api<OAuthStatus>('/accounts/oauth/start', {
         method: 'POST',
-        body: JSON.stringify({ provider, proxyId })
+        body: JSON.stringify({ provider: 'cloudcode', proxyId })
       });
       notified.current = false;
       setFlow(next);
@@ -119,22 +114,15 @@ export function AddAccountDialog({
         <div className="form-grid">
           <div className="form-row">
             <div className="field">
-              <label htmlFor="provider">账号来源</label>
-              <select id="provider" value={provider} onChange={(event) => setProvider(event.target.value as 'cloudcode' | 'robin')}>
-                <option value="cloudcode">Antigravity（Cloud Code）</option>
-                <option value="robin">Gemini App（Argon）</option>
-              </select>
-            </div>
-            <div className="field">
-              <label htmlFor="add-proxy">出口代理{provider === 'robin' ? '（必选）' : '（可选）'}</label>
+              <label htmlFor="add-proxy">出口代理（可选）</label>
               <select id="add-proxy" value={proxyId} onChange={(event) => setProxyId(event.target.value)}>
-                <option value="">{provider === 'robin' ? '请选择代理' : '默认出口'}</option>
+                <option value="">默认出口</option>
                 {(proxies?.proxies || []).map((proxy) => <option key={proxy.id} value={proxy.id}>{proxy.name} · {proxy.endpoint}</option>)}
               </select>
             </div>
           </div>
           <div className="notice info">
-            <span>Antigravity 账号授权完成后会自动重检并刷新额度；Gemini App 账号会绑定所选代理。授权链接和回调地址包含一次性凭据，不要分享。</span>
+            <span>Antigravity（Cloud Code）账号授权完成后会自动重检并刷新额度。授权链接和回调地址包含一次性凭据，请勿分享。</span>
           </div>
           {error ? <div className="login-error">{error}</div> : null}
           <button className="btn" type="button" onClick={start} disabled={starting}>{starting ? '正在创建授权…' : '开始授权'}</button>

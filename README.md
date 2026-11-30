@@ -8,7 +8,7 @@
 >
 > **With sincere thanks to LeeFeee and every upstream contributor.** This repository is an independently maintained fork of [LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway), developed around a separated proxy core and standalone management service. Original protocol work, project history, copyright attribution, and the [MIT license](LICENSE) are preserved.
 
-**当前版本：`1.7.1-bailey.52`** · 代理基座与独立后台（Proxy core + separate admin）
+**当前版本：`1.7.1-bailey.53`** · 代理基座与独立后台（Proxy core + separate admin）
 
 - **代理基座（根目录）**：承担协议转换、直连传输、账号凭据、API 密钥、出口代理、额度调度与请求日志。npm 安装包仅包含基座。
 - **独立管理后台（`manager/`）**：提供静态前端 `/admin/` 和独立 Node 管理 API，通过回环 `/_admin/v1` 访问基座，涵盖看板、账号卡片（完整邮箱、健康/TOS、套餐、启停、额度与重置时间、代理绑定、备注）、用量、日志、模型、密钥和设置（含代理管理）。账号筛选为平铺按钮。安装部署见 [manager/README.md](manager/README.md)。
@@ -45,6 +45,8 @@
 
 ## 中文
 
+Magpie 内嵌插件 0.1.0 提供另一种安装方式，账号、额度、调度和日志在插件内运行。安装要求、配套宿主和验收范围见[插件说明](plugins/magpie/README.md)。
+
 ### 简介与核心能力
 
 Antigravity Gateway 是运行在本机或服务器的 Anthropic / OpenAI 兼容代理网关。Claude Code、Codex CLI、Trae、DeepSeek Harness（DSH）、Hermes 及其他兼容客户端可以通过它调用账号可用的模型。网关支持导入本地 Antigravity CLI（`agy`）登录态，也可以维护独立的托管账号池。
@@ -57,7 +59,7 @@ Antigravity Gateway 是运行在本机或服务器的 Anthropic / OpenAI 兼容�
 
 - **全协议与实时流式**：同时提供 Anthropic Messages（`/v1/messages`）、OpenAI Responses（`/v1/responses`）与 Chat Completions（`/v1/chat/completions`）。直连模式下，Anthropic 与 Responses 即使携带工具声明也会实时推送文本和思考流，结束前按原序补发工具调用及思考签名。
 - **原生 Go 传输与 1.5.9 协议对齐**：内置 6 种平台/架构的原生传输二进制（普通安装无需 Go 环境；源码重建使用 `npm run build:native`，要求 Go 1.27.2）。模型 RPC 走 HTTP/1.1，OAuth 刷新走 HTTP/2，按账号代理地址复用独立 helper 进程。详见 [docs/agy-1.5.9-compatibility.md](docs/agy-1.5.9-compatibility.md)。
-- **多账号池与分组额度调度**：Argon、Hydrogen、Gemini 与 Claude/GPT 共用统一 Cloud Code 账号池，按各账号实时模型目录过滤候选，并按模型组（Gemini、Claude/GPT、Argon）独立计算 5h 与周额度余量。内置 5h 10% / 周 5% 保留线、20/5 轮及 5 小时会话亲和、容量 503 冷却排队与异常账号隔离。
+- **多账号池与分组额度调度**：Argon、Hydrogen、Gemini 与 Claude/GPT 共用统一 Cloud Code 账号池，按各账号实时模型目录过滤候选，并分别计算 Gemini 和 Claude/GPT 的 5h 与周额度余量。过渡期的 Argon 使用 Gemini 额度。内置 5h 10% / 周 5% 保留线、20/5 轮及 5 小时会话亲和、容量 503 冷却排队与异常账号隔离。
 - **账号独立代理与一键启停**：每个账号可绑定独立 HTTP/HTTPS CONNECT 代理，认证刷新、额度查询、模型列表、对话与生图统一走绑定出口；代理故障不回落直连。独立后台支持在账号列表中一键启用或暂停账号并记录审计。
 - **客户端与工具兼容**：内置 Claude Code / Claude Desktop SDK、Codex / OpenCodex、DSH、Hermes 的工具与指令适配，支持未知客户端语义推导和自定义工具往返。Schema 校验在 2 个有界 worker 中执行，带 2,048 条编译 LRU 缓存，不阻塞主线程。其他客户端（如 Pi、OpenClaw、OpenCode）如需自行适配，请看 [客户端适配指南](docs/client-adaptation-guide.md)。
 - **多媒体、生图与安全边界**：支持 OpenAI Images/Files 接口、原生参考图编辑，以及图片、视频、音频、PDF 和普通文件理解。内置请求体与媒体内存预算、4+4 独立媒体/生图并发池、多密钥模式（`AGY_MULTI_KEY=1`）、受信任代理 IP 识别（`ANTIGRAVITY_TRUST_PROXY`）与优雅停机排空。
@@ -251,7 +253,7 @@ curl http://127.0.0.1:9897/v1/models
 #### 动态模型目录与思考参数
 
 - **以账号实时目录为准**：`/v1/models` 的 `data[]` 和扩展 `models[]` 返回各账号实时发现的真实模型 ID、上下文窗口、输出上限、媒体能力及思考档位，排除上游明确 `disabled` 的条目。模型目录仅用于展示与能力约束，不会拦截客户端主动指定的其他模型 ID。
-- **Argon / Hydrogen / Sonar**：全部通过统一 Cloud Code 账号池调度，不再保留已退役的 Gemini App / Robin 通道。请使用目录返回的精确模型 ID（如 `gemini-4-argon-low/medium/high`、`gemini-4-hydrogen-low/medium/high/xhigh`、`gemini-4-hydrogen-sonar`）。
+- **Cloud Code 模型目录**：全部通过统一 Cloud Code 账号池调度，不再保留已退役的 Gemini App / Robin 通道。请使用目录返回的精确模型 ID（如 `gemini-4-hydrogen-sonar`）。上游撤下 Argon 后，成功刷新目录会从模型列表移除对应 ID。
   - `gemini-4-hydrogen-xhigh` 映射数字 `thinkingLevel: 100`；Gemini 4 系列显式小 `thinking_budget` 自动保底 1024。
   - `gemini-4-hydrogen-sonar` 支持选择 `low` / `medium` / `high`（或数字 `1` / `2` / `3`，Chat 用 `reasoning_effort`，Responses 用 `reasoning.effort`，Anthropic 用 `output_config.effort`）；不传时使用目录默认 `LOW`，传入 `xhigh`/`minimal` 在本地直接返回 400。
   - `gemini-4-argon`、Carbon、Neon 等支持缺签名的旧工具历史兼容续接，已有真实思考签名始终优先保留。
@@ -310,7 +312,7 @@ python3 skills/antigravity-video-understanding/scripts/analyze_video.py \
 
 #### 分组额度优先与保留线
 
-- **按模型组独立比较**：Gemini、Claude/GPT、Argon 三组分别读取各自的 5h 与周额度快照，缺失组不借用其他组余额。
+- **按模型组独立比较**：Gemini 与 Claude/GPT 分别读取自己的 5h 和周额度。目录中仍有的 Argon 共享 Gemini 的保留线和会话轮数。旧 Argon 独立余额不计入汇总。
 - **保留线**：任一有效窗口到达 **5h 剩余 ≤ 10%** 或 **周剩余 ≤ 5%** 时停止向该账号派发该组新请求（粘性会话、排队和兜底均遵守）。所有账号均达保留线时返回 `429 quota_reserve_reached`。受在途请求与上游刷新延迟影响，最终余额可能略低于保留线。
 - **余量排序**：计算各有效窗口的可用余量 `(剩余比例 - 保留比例) / (1 - 保留比例)`，先比两项中较紧的一项，再比另一项；完整读数优先于部分读数与未知读数；同等余量按账号权重轮询。
 - **快照刷新**：后台约每 30 分钟全量刷新一次；活跃账号最短每 1 分钟补查摘要，当前组余量 ≤ 20% 时缩短至 15 秒（最多 2 个账号并发刷新，请求自动合并）。
@@ -466,6 +468,8 @@ npm uninstall --global antigravity-gateway
 
 ## English
 
+The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. See its companion-host requirement, installation guide and acceptance scope.
+
 ### Overview & key capabilities
 
 Antigravity Gateway is an Anthropic/OpenAI-compatible proxy gateway for local or server deployment. It lets Claude Code, Codex CLI, Trae, DeepSeek Harness (DSH), Hermes, and other compatible clients call models available on imported local Antigravity CLI (`agy`) credentials or a managed account pool.
@@ -474,11 +478,11 @@ The default `direct` transport talks directly to Cloud Code without the `agy` Ag
 
 > Unofficial project intended for learning, compatibility research, and personal testing. Upstream plans, quotas, regional rules, and terms of service always apply. See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/baileyh8/antigravity-gateway/releases) for full version history.
 
-Key capabilities in `1.7.1-bailey.52`:
+Key capabilities in `1.7.1-bailey.53`:
 
 - **Full protocol coverage with live streaming**: Exposes Anthropic Messages (`/v1/messages`), OpenAI Responses (`/v1/responses`), and Chat Completions (`/v1/chat/completions`). In direct mode, Anthropic and Responses stream text and thinking deltas live even when tools are declared, emitting thought-signature carriers and tool calls in order before completion.
 - **Native Go transport aligned with agy CLI 1.5.9**: Bundles verified native helper binaries for 6 OS/arch targets (no Go toolchain required for normal installs; `npm run build:native` requires Go 1.27.2). Model RPCs use HTTP/1.1 while OAuth refreshes use HTTP/2, with isolated helper reuse per account proxy. See [docs/agy-1.5.9-compatibility.md](docs/agy-1.5.9-compatibility.md).
-- **Managed account pool & group-aware quota scheduling**: Argon, Hydrogen, Gemini, and Claude/GPT share one Cloud Code pool filtered by each account's live model catalog. Scheduling compares usable headroom per quota group (Gemini, Claude/GPT, Argon) with a 10% five-hour / 5% weekly reserve, 20/5-turn and 5-hour sticky affinity, model-scoped capacity 503 cooldowns, and automatic quarantine on auth/challenge failures.
+- **Managed account pool & group-aware quota scheduling**: Argon, Hydrogen, Gemini, and Claude/GPT share one Cloud Code pool filtered by each account's live model catalog. Scheduling compares usable headroom per quota group (Gemini or Claude/GPT, with Argon sharing Gemini) with a 10% five-hour / 5% weekly reserve, 20/5-turn and 5-hour sticky affinity, model-scoped capacity 503 cooldowns, and automatic quarantine on auth/challenge failures.
 - **Per-account proxies & standalone admin**: Bind an HTTP/HTTPS CONNECT proxy per account so auth refreshes, quota probes, model discovery, chat, and image requests all share the same egress without falling back to direct access. The standalone `/admin/` UI shows full account emails across account cards, dashboard, usage and logs, with inline enable/pause switches and audit logging.
 - **Client & tool compatibility**: Built-in adapters for Claude Code / Claude Desktop SDK, Codex / OpenCodex, DSH, and Hermes, plus semantic tool inference and custom tool round-tripping for unknown clients. JSON Schema validation runs in 2 bounded workers with a 2,048-entry compiled LRU cache off the main thread. For adapting other clients (such as Pi, OpenClaw, or OpenCode), see [docs/client-adaptation-guide.md](docs/client-adaptation-guide.md).
 - **Multimodal, images & safeguards**: Supports OpenAI Images/Files APIs, native reference-image editing, and image/video/audio/PDF/file inputs, alongside request/media memory budgets, separate 4+4 media/image pools, multi-key auth (`AGY_MULTI_KEY=1`), trusted-proxy IP resolution (`ANTIGRAVITY_TRUST_PROXY`), and graceful shutdown draining.
@@ -641,7 +645,7 @@ The endpoint selects the protocol for anonymous and Magpie-forwarded requests. T
 #### Live model catalog & thinking controls
 
 - `/v1/models` returns actual per-account Cloud Code metadata (IDs, context/output limits, media flags, and supported thinking levels) in both `data[]` and extended `models[]`, excluding explicitly `disabled` entries.
-- **Argon / Hydrogen / Sonar** all use the unified Cloud Code pool (the retired Gemini App / Robin channel is removed). Always pick exact catalog IDs such as `gemini-4-argon-low/medium/high`, `gemini-4-hydrogen-low/medium/high/xhigh`, and `gemini-4-hydrogen-sonar`.
+- **Cloud Code models** use the unified Cloud Code pool (the retired Gemini App / Robin channel is removed). Always pick exact catalog IDs such as `gemini-4-hydrogen-sonar`. A successful catalog refresh removes withdrawn Argon IDs from the model list.
   - `gemini-4-hydrogen-xhigh` maps to numeric `thinkingLevel: 100`; small explicit `thinking_budget` values on Gemini 4 models clamp to a 1024 floor.
   - `gemini-4-hydrogen-sonar` accepts selectable `low` / `medium` / `high` (or `1` / `2` / `3` via `reasoning_effort`, `reasoning.effort`, or `output_config.effort`), defaulting to catalog `LOW` and rejecting `xhigh`/`minimal` locally with HTTP 400.
   - Unsigned legacy tool history is supported on Argon, Carbon, and Neon while always preferring genuine thought signatures.
@@ -682,7 +686,7 @@ curl http://127.0.0.1:9897/v1/files \
 
 ### Scheduling, proxies & standalone admin
 
-- **Quota groups & reserves**: Gemini, Claude/GPT, and Argon are tracked independently. Accounts stop receiving new work for a group when a valid **5h window is ≤ 10%** or **weekly window is ≤ 5%** (`429 quota_reserve_reached` when all accounts hit reserve). Usable headroom `(remaining - reserve) / (1 - reserve)` compares the tighter window first, then the other window, breaking ties by configured weight. Active-account quota summaries refresh every 1 min (15s at ≤ 20% remaining), with ~30 min full refreshes.
+- **Quota groups & reserves**: Gemini and Claude/GPT have separate quotas. Any Argon models still in the catalog share Gemini reserves and affinity turn budgets. Legacy Argon balances are excluded from totals. Accounts stop receiving new work for a group when a valid **5h window is ≤ 10%** or **weekly window is ≤ 5%** (`429 quota_reserve_reached` when all accounts hit reserve). Usable headroom `(remaining - reserve) / (1 - reserve)` compares the tighter window first, then the other window, breaking ties by configured weight. Active-account quota summaries refresh every 1 min (15s at ≤ 20% remaining), with ~30 min full refreshes.
 - **Sticky affinity & failure protection**: Affinity tracks `(routing session, account, model group)` over a fixed **5-hour** window (`ANTIGRAVITY_AFFINITY_TTL_SECONDS`) and rebalances after **20 successful model requests** (**5** when any valid window of the group is ≤ 20%), whichever comes first. Explicit `x-client-id`/`x-agent-id`, `x-session-id`/`x-conversation-id`, `x-parent-session-id`, and `x-routing-affinity-id` headers stay local (only irreversible hashes go upstream).
 - **Capacity 503 & deferred stream start**: Explicit `MODEL_CAPACITY_EXHAUSTED` (503) applies a model-scoped cooldown. An upstream 429 without structured account throttling evidence ends the request before endpoint or account failover, preserving safe first-error evidence and valid upstream backoff. Confirmed account throttling retains model-scoped scheduling. Direct Responses defers SSE headers until upstream acceptance by default (`X-AGY-Defer-Stream-Start: 0` restores early streaming).
 - **429 error evidence** (unreleased): Chat SSE and Responses error objects use `error_source` to identify `upstream` or `gateway` refusals. The `upstream_*` fields carry supported structured codes and statuses, a direct `ErrorInfo.reason` when available, and a valid original upstream `Retry-After`. The `local_cooldown_seconds` field carries the remaining pool cooldown. The `first_upstream_429` object describes the first refusal for the same account and model in the current request. Clients can echo a returned `retry_id` in `X-AGY-Retry-Id` on an identical request to recover that evidence when the same cooldown still governs the local refusal.

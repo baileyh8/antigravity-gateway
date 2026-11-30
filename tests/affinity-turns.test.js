@@ -6,7 +6,7 @@ const { AccountPool } = require('../src/account-pool');
 const { AccountStore } = require('../src/account-store');
 const { ExecutionSlots, WaitBudget } = require('../src/admission-control');
 const { affinityTurnLimit, SESSION_TTL_MS } = require('../src/account-scheduling');
-const { affinityBinding } = require('../src/session-affinity');
+const { affinityBinding, normalizeAffinity } = require('../src/session-affinity');
 const NOW = Date.parse('2026-11-03T00:00:00Z');
 const MODEL = 'gemini-4-argon';
 const models = ['gemini-test', 'claude-test', 'gpt-test', MODEL, 'gemini-3.1-flash-image'];
@@ -140,7 +140,7 @@ for (const channel of ['cloudcode']) {
   });
 }
 
-test('Gemini, Claude/GPT and Argon keep independent bindings and counts; images cannot bypass the Gemini turn budget', async t => {
+test('Argon and images share the Gemini affinity budget while Claude/GPT keeps its own', async t => {
   const state = fixture(t, 'cloudcode', .2);
   for (let i = 0; i < 5; i++) await state.turn('chat', 'gemini-test');
   await state.turn('chat', 'claude-test');
@@ -150,8 +150,23 @@ test('Gemini, Claude/GPT and Argon keep independent bindings and counts; images 
   assert.equal(state.binding('gemini-test').turns, 1);
   assert.equal((await state.turn('chat', 'gpt-test')).accountId, 'a');
   assert.equal(state.binding('claude-test').turns, 2);
-  assert.equal((await state.turn()).accountId, 'a');
-  assert.equal(state.binding().turns, 1);
+  assert.equal((await state.turn()).accountId, 'b');
+  assert.equal(state.binding().turns, 2);
+});
+
+test('saved Argon affinity moves into Gemini once without renewing the binding', () => {
+  const argon = { accountId: 'a', at: NOW - 10, turns: 3 };
+  const root = { ...argon, groups: { argon } };
+  const load = () => normalizeAffinity(root, NOW);
+  assert.deepEqual(load().groups, { gemini: argon });
+  root.groups.gemini = { accountId: 'a', at: NOW - 20, turns: 4 };
+  const merged = load();
+  assert.deepEqual(merged.groups, { gemini: { accountId: 'a', at: NOW - 20, turns: 7 } });
+  assert.deepEqual(normalizeAffinity(merged, NOW), merged);
+  root.groups.gemini = { accountId: 'b', at: NOW - 5, turns: 1 };
+  assert.deepEqual(load().groups.gemini, root.groups.gemini);
+  root.groups.argon.at = NOW - SESSION_TTL_MS - 1;
+  assert.deepEqual(load().groups.gemini, root.groups.gemini);
 });
 
 test('parallel requests reserve turn budget before dispatch and late successes cannot move a newer binding back', async t => {

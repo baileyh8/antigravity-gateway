@@ -31,7 +31,7 @@ test('the inclusive 5% reserve follows only the requested group and its unexpire
     const snapshot = { groups: [group('gemini', remaining), group('3p', .8), group('gemini-argon', .8)] };
     assert.equal(quotaReserveReached(snapshot, NOW, 'gemini-test', 'cloudcode'), true);
     assert.equal(quotaReserveReached(snapshot, NOW, 'claude-test', 'cloudcode'), false);
-    assert.equal(quotaReserveReached(snapshot, NOW, 'gemini-4-argon-low', 'cloudcode'), false);
+    assert.equal(quotaReserveReached(snapshot, NOW, 'gemini-4-argon-low', 'cloudcode'), true);
   }
   assert.equal(quotaReserveReached({ groups: [group('gemini', .05001)] }, NOW, 'gemini-test'), false);
   for (const remaining of [null, undefined, '', false, NaN]) {
@@ -73,6 +73,22 @@ test('an entirely protected Cloud Code group rejects without dispatch and resume
   assert.equal(calls(), 0);
   snapshots.get(accounts[0].id).groups[0].buckets[0].remainingFraction = .06;
   assert.equal((await pool.send({}, 'gemini-test')).accountId, accounts[0].id);
+  assert.equal(calls(), 1);
+});
+
+test('Argon dispatch observes both Gemini floors and resumes only after both recover', async t => {
+  const { pool, snapshots, calls } = cloud(t);
+  const model = 'gemini-4-argon-low';
+  for (const [five, week] of [[.09, .8], [.10, .8], [.8, .05], [.8, .04]]) {
+    for (const snapshot of snapshots.values()) {
+      snapshot.groups = [group('gemini', week), group('3p', 1)];
+      snapshot.groups[0].buckets.push(...group('gemini', five, '5h').buckets);
+    }
+    await assert.rejects(pool.send({}, model, { routingKey: 'argon-session' }), { code: 'quota_reserve_reached', status: 429 });
+  }
+  assert.equal(calls(), 0);
+  for (const snapshot of snapshots.values()) snapshot.groups[0].buckets[0].remainingFraction = .06;
+  await pool.send({}, model, { routingKey: 'argon-session' });
   assert.equal(calls(), 1);
 });
 

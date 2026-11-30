@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { accountHealth, accountPlan, quotaIsStale, resetTimeLabel } from '@/lib/account-presentation';
 import { fmtRelative, fmtTime } from '@/lib/format';
-import { quotaBucketKey, quotaBucketLabel, quotaGroupLabel } from '@/lib/quota';
+import { currentQuotaGroups, quotaBucketKey, quotaBucketLabel, quotaGroupLabel } from '@/lib/quota';
 import { BASE_PATH } from '@/lib/base-path';
 import type { Account, ProxySnapshot, QuotaBucket } from '@/lib/types';
 
@@ -34,7 +34,7 @@ export function AccountCard({ account, proxies, proxyError, now, canEdit, toggli
   const bindingKey = account.providerType === 'robin' ? `robin:${account.id}` : account.id;
   const proxyId = proxies?.bindings[bindingKey];
   const proxy = proxies?.proxies.find((item) => item.id === proxyId);
-  const groups = account.quota?.groups || [];
+  const groups = currentQuotaGroups(account.quota?.groups);
   const stale = quotaIsStale(account.quota, now);
   const updatedAt = account.quota?.observedAt || account.quota?.updatedAt;
   const failure = account.healthMessage || account.lastError;

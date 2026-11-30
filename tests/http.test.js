@@ -138,6 +138,7 @@ test('model presentation follows the configured priority without mutating discov
 test('startup banner shows only featured real IDs and client base URLs', () => {
   const models = [
     'gemini-2.5-pro',
+    'gemini-4-argon',
     'gemini-3.8-flash-high',
     'gemini-3.8-flash-low',
     'gemini-3.7-flash-low',

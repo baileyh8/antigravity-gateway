@@ -1,0 +1,2 @@
+# Unified diffs prefix unchanged Go tab-indented lines with a context space.
+*.patch whitespace=-space-before-tab

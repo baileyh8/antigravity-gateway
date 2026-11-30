@@ -159,7 +159,7 @@ class AccountPool {
     for (const [routingKey, value] of Object.entries(state.affinities)) {
       const at = Number(value?.at);
       if (routingKey && value?.accountId && Number.isFinite(at)) {
-        this.sessions.set(routingKey, normalizeAffinity({ ...value, at }));
+        this.sessions.set(routingKey, normalizeAffinity({ ...value, at }, this.now()));
       }
     }
     for (const [accountId, value] of Object.entries(state.health)) {
@@ -564,9 +564,9 @@ class AccountPool {
     return { account: this.status().find((item) => item.id === id) };
   }
 
-  eligible(model, excluded = new Set()) {
+  eligible(model, excluded = new Set(), allowedIds) {
     const now = this.now();
-    return [...this.entries.values()].filter((entry) => this.isEntryEligible(entry, model, excluded, now));
+    return [...this.entries.values()].filter(entry => (!allowedIds || allowedIds.has(entry.account.id)) && this.isEntryEligible(entry, model, excluded, now));
   }
 
   isEntryEligible(entry, model, excluded = new Set(), now = this.now()) {
@@ -718,7 +718,7 @@ class AccountPool {
     return output.concat(this.quotaRanks(model, this.eligible(model, excluded)).map(({ entry }) => entry));
   }
 
-  selectAccount(model, routingKey, excluded, { preferredAccountId = '', allowSticky = true } = {}) {
+  selectAccount(model, routingKey, excluded, { preferredAccountId = '', allowSticky = true, allowedIds } = {}) {
     const now = this.now();
     const bound = routingKey ? affinityBinding(this.sessions.get(routingKey), model, 'cloudcode') : null;
     const sticky = bound ? this.entries.get(bound.accountId) : null;
@@ -726,13 +726,13 @@ class AccountPool {
     const rotate = allowSticky && bound && !active;
     if (allowSticky) {
       const preferred = preferredAccountId ? this.entries.get(preferredAccountId) : null;
-      if (preferred && !(rotate && preferred.account.id === bound.accountId) && this.admission.available('cloudcode', preferred.account.id) && this.isEntryEligible(preferred, model, excluded, now)) return this.refreshSelectedAccount(preferred, model);
+      if (preferred && (!allowedIds || allowedIds.has(preferred.account.id)) && !(rotate && preferred.account.id === bound.accountId) && this.admission.available('cloudcode', preferred.account.id) && this.isEntryEligible(preferred, model, excluded, now)) return this.refreshSelectedAccount(preferred, model);
       // Affinity still avoids ranking and account scans, but must check the
       // cached reserve. Active-account summary refreshes are throttled/coalesced.
-      if (active && sticky && this.admission.available('cloudcode', sticky.account.id) && this.isEntryEligible(sticky, model, excluded, now)) return this.refreshSelectedAccount(sticky, model);
+      if (active && sticky && (!allowedIds || allowedIds.has(sticky.account.id)) && this.admission.available('cloudcode', sticky.account.id) && this.isEntryEligible(sticky, model, excluded, now)) return this.refreshSelectedAccount(sticky, model);
     }
 
-    const candidates = this.eligible(model, excluded).filter(entry => this.admission.available('cloudcode', entry.account.id));
+    const candidates = this.eligible(model, excluded, allowedIds).filter(entry => this.admission.available('cloudcode', entry.account.id));
     const alternatives = rotate ? candidates.filter(entry => entry.account.id !== bound.accountId) : candidates;
     const ranks = this.quotaRanks(model, alternatives.length ? alternatives : candidates);
     this.cleanupSessions();
@@ -788,9 +788,23 @@ class AccountPool {
     }
   }
 
-  async executeWithPool(model, options, { invoke, fallbackInvoke, allowPreferred = false, includeFallbackAccountId = false, failureSource = 'model_request' }) {
-    await this.waitForModelCapacity(model, options.signal);
-    if (!this.hasManagedAccounts()) {
+  async acquireManaged(model, options, attempted, selection) {
+    const routingKey = options.routingKey || options.sessionId;
+    let finishAffinity = () => {};
+    const lease = await this.admission.acquireAccount(() => {
+      const entry = this.selectAccount(model, routingKey, attempted, selection);
+      if (entry) finishAffinity = this.reserveSession(routingKey, entry.account.id, model, options);
+      return entry;
+    }, { signal: options.signal, provider: 'cloudcode',
+      hasCandidates: () => this.eligible(model, attempted, selection.allowedIds).length > 0 });
+    if (!lease) return null;
+    return { entry: lease.entry, model, routingKey, finishAffinity,
+      release() { finishAffinity(false); lease.release(); } };
+  }
+
+  async executeWithPool(model, options, { invoke, fallbackInvoke, allowPreferred = false, includeFallbackAccountId = false, failureSource = 'model_request', admitted }) {
+    if (!admitted) await this.waitForModelCapacity(model, options.signal);
+    if (!admitted && !this.hasManagedAccounts()) {
       if (!this.canUseFallback()) throw this.noAccountError(model, options.rateLimitRetry);
       const localEntry = { account: { id: 'local-agy-session' }, healthState: 'available' };
       if (this.quotaProtected(localEntry, model)) throw quotaReserveError();
@@ -824,26 +838,21 @@ class AccountPool {
       } finally { releaseFallback(); }
     }
 
-    await this.ensureModelCatalogs(options.signal);
+    if (!admitted) await this.ensureModelCatalogs(options.signal);
 
     const routingKey = options.routingKey || options.sessionId;
     const attempted = new Set();
     let lastError, lastCooldown;
     while (true) {
       if (options.signal?.aborted) throw lastError || options.signal.reason || new Error('请求已取消');
-      let finishAffinity = () => {};
-      const lease = await this.admission.acquireAccount(() => {
-        const selected = this.selectAccount(model, routingKey, attempted, {
-          ...(allowPreferred ? { preferredAccountId: options.accountId } : {}),
-          allowSticky: attempted.size === 0
-        });
-        if (selected) finishAffinity = this.reserveSession(routingKey, selected.account.id, model, options);
-        return selected;
-      }, { signal: options.signal, provider: 'cloudcode', hasCandidates: () => this.eligible(model, attempted).length > 0 });
+      const lease = admitted || await this.acquireManaged(model, options, attempted, {
+        preferredAccountId: allowPreferred ? options.accountId : '',
+        allowSticky: attempted.size === 0
+      });
       const entry = lease?.entry;
       if (!entry) break;
       const capacity = this.capacityError(model);
-      if (capacity) { finishAffinity(false); lease.release(); throw capacity; }
+      if (capacity) { lease.release(); throw capacity; }
       attempted.add(entry.account.id);
       let responseSeen = false;
       try {
@@ -867,7 +876,7 @@ class AccountPool {
         if (this.isCurrentEntry(entry)) {
           entry.lastSuccessAt = new Date(this.now()).toISOString();
           entry.lastError = '';
-          finishAffinity(true);
+          lease.finishAffinity(true);
         }
         return { ...result, accountId: entry.account.id };
       } catch (error) {
@@ -902,7 +911,8 @@ class AccountPool {
           const now = this.now();
           throw this.describeRateLimit(error, (lastCooldown?.until || now) - now, lastCooldown, options.rateLimitRetry);
         }
-      } finally { finishAffinity(false); lease.release(); }
+        if (admitted) throw error;
+      } finally { lease.release(); }
     }
     if (!lastError) throw this.noAccountError(model, options.rateLimitRetry);
     if (lastError.status === 429) {
