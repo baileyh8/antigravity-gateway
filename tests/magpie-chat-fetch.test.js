@@ -10,13 +10,13 @@ function call(routing, body, route = 'chat/completions') {
     headers: { 'x-magpie-account-ticket': 'test-ticket' } });
 }
 
-test('malformed Chat requests and unsupported paths release the booking before upstream dispatch', async () => {
+test('malformed requests are rejected without booking or dispatch', async () => {
   const released = [];
   const routing = { cancelSelection: id => released.push(id), dispatch: () => assert.fail('unexpected dispatch') };
   assert.equal((await call(routing, '{')).status, 400);
   assert.equal((await call(routing, 'null')).status, 400);
   assert.equal((await call(routing, '{}', 'embeddings')).status, 404);
-  assert.deepEqual(released, Array(3).fill('test-ticket'));
+  assert.deepEqual(released, []);
 });
 
 test('first upstream refusal reaches the host before SSE with a single dispatch and its delay', async () => {

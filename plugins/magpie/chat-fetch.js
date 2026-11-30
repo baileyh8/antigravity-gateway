@@ -10,7 +10,7 @@ const { quotaReserveResponse } = require('./admission-response');
 function createChatFetch(routing, getAuth, schemaPool) {
   return async (input, init) => {
     const request = new Request(input, init);
-    const ticket = request.headers.get('x-magpie-account-ticket');
+    let model = '';
     const options = { signal: request.signal, pool: schemaPool };
     try {
       if (request.method !== 'POST' || new URL(request.url).pathname !== '/v1/chat/completions') {
@@ -25,6 +25,7 @@ function createChatFetch(routing, getAuth, schemaPool) {
       if (!payload || !Array.isArray(payload.messages) || typeof payload.model !== 'string' || !payload.model) {
         return Response.json({ error: { code: 'invalid_chat_request' } }, { status: 400 });
       }
+      model = payload.model;
       const normalized = await normalizeChatAsync(payload, options);
       const result = await routing.dispatch(getAuth, request.headers, normalized, payload.model, { signal: request.signal });
       const body = chatResponse(payload.model, await finalizeModelResultAsync(normalized, result, options));
@@ -41,17 +42,18 @@ function createChatFetch(routing, getAuth, schemaPool) {
       }), { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' } });
     } catch (error) {
       request.signal.throwIfAborted();
-      const reserve = quotaReserveResponse(error);
+      const reserve = quotaReserveResponse(error, model);
       if (reserve) return reserve;
       const retry = cooldownSeconds(error);
       const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 500;
       const detail = status === 500 ? { code: 'plugin_error', message: 'AGY 处理请求失败' } : clientError(error);
+      // The native login represents a pool, not one Google account. Magpie's
+      // standard error classifier scopes a named rate/quota limit to its model,
+      // so an exhausted Gemini pool cannot rest the independent Claude/GPT one.
+      if (status === 429 && model) detail.message = `Model ${model}: ${detail.message}`;
       return Response.json({ error: detail }, {
         status, headers: retry ? { 'retry-after': String(retry) } : {}
       });
-    } finally {
-      // Parsing or schema validation may reject before dispatch takes the slot.
-      if (ticket) routing.cancelSelection(ticket);
     }
   };
 }

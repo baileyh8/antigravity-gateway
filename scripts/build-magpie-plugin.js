@@ -15,6 +15,9 @@ for (const name of ["src", "native/bin", "node_modules", "plugins/magpie"]) {
   });
 }
 fs.rmSync(path.join(destination, "plugins/magpie/tests"), { recursive: true });
+// Historical .53 companion-host sources are retained in Git, not installed.
+fs.rmSync(path.join(destination, "plugins/magpie/patches"), { recursive: true, force: true });
+fs.rmSync(path.join(destination, "plugins/magpie/account-routing.js"), { force: true });
 fs.copyFileSync(
   path.join(root, "plugins/magpie/package.json"),
   path.join(destination, "package.json"),
@@ -27,7 +30,6 @@ fs.copyFileSync(
 fs.writeFileSync(
   path.join(destination, "NOTICE.md"),
   "Based on LeeFeee/antigravity-gateway, maintained by Bailey. Original MIT attribution is preserved in LICENSE.\n" +
-    "The Magpie host selection patch is distributed under its original license in plugins/magpie/patches/Magpie-LICENSE.\n" +
     "StraviaPlatform was studied for interface design. No Stravia source is included.\n",
 );
 console.log(destination);

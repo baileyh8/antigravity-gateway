@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-embedded",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Embedded AGY account pool, direct transport and management inside Magpie",
   "license": "MIT",
   "type": "commonjs",

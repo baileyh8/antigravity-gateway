@@ -6,7 +6,7 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
-const { AccountStore, AccountPool, ProxyManager, createAccountRouting, createMagpieProvider, SchemaWorkerPool, nativeCloudCodeFetch, resolveNativeBinary } =
+const { AccountStore, AccountPool, ProxyManager, createPoolDispatch, createMagpieProvider, SchemaWorkerPool, nativeCloudCodeFetch, resolveNativeBinary } =
   createRequire(import.meta.url)('./core.cjs')
 const dir = os.homedir()
 const model = 'gemini-fixture'
@@ -74,32 +74,36 @@ async function start() {
   let snapshots = {}
   const lookup = id => snapshots[id]
   pool.quotaManager = {peek: lookup, get: lookup, getSchedulingSnapshot: lookup}
-  const routing = createAccountRouting(pool, proxies)
+  const routing = createPoolDispatch(pool, proxies)
   function loadQuotas() {
     const fractions = JSON.parse(fs.readFileSync(path.join(dir, 'quota.json'), 'utf8'))
     snapshots = Object.fromEntries(ids.map(id => [id, {groups:[{id:'gemini',
       buckets:['5h','weekly'].map((window, i) => ({window,remainingFraction:fractions[id][i]}))}, {id:'3p',buckets:[{window:'weekly',remainingFraction:.80}]}]}]))
   }
-  return {pool, proxies, schemas, routing: {
-    ...routing,
-    async selectAccount(input) {
-      const result = await routing.selectAccount(input)
-      record('plans.jsonl',{session:input.session,model:input.model,status:result.status || 200})
-      return result
-    }
-  }, loadQuotas}
+  const dispatch = routing.dispatch
+  routing.dispatch = (...args) => { loadQuotas(); return dispatch(...args) }
+  return {pool, proxies, schemas, routing, loadQuotas}
 }
 
-export const RoutingAcceptance = async () => createMagpieProvider(async () => {
+export const RoutingAcceptance = async () => { const provider = createMagpieProvider(async () => {
   const runtime = await (core ??= start())
   if (fs.existsSync(path.join(dir, 'quota.json'))) runtime.loadQuotas()
   return runtime
 }, [{
   type:'api',label:'Test login',keyless:true,prompts:[{type:'text',key:'id',message:'Fixture ID'}],
   async authorize({id}) {
-    if (!ids.includes(id)) return {type:'failed'}
+    if (![...ids,'POOL'].includes(id)) return {type:'failed'}
+    if (id === 'POOL') return {type:'success',key:'fixture-pool',metadata:{email:'AGY 账号池',kind:'pool',routingId:'agy-account-pool'}}
     const email = id.toLowerCase() + '@example.invalid'
     store.save({id,email,enabled:true,accessToken:'synthetic'})
     return {type:'success',key:'fixture-'+id,metadata:{email,routingId:id}}
   }
 }])
+ const list = provider.provider.models
+ provider.provider.models = async (...args) => {
+   const result = await list(...args)
+   record('catalog.jsonl',{kind:args[1]?.auth?.metadata,models:Object.keys(result),entries:core ? [...(await core).pool.entries.keys()] : []})
+   return result
+ }
+ return provider
+}
