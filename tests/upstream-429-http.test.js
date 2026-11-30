@@ -14,7 +14,7 @@ const secondsHint = '75';
 const dateHint = 'Sun, 01 Jan 2040 00:00:00 GMT';
 const models = Object.fromEntries(
   ['retry', 'sparse', 'invalid', 'wrong-date', 'embedded', 'code8-chat', 'code8-responses',
-    'race', 'rotate', 'capacity', 'capacity-chat', 'generic', 'generic-chat'].map(name => [name, 'gemini-fixture-' + name])
+    'race', 'rotate', 'structure', 'ambiguous-chat', 'ambiguous-responses', 'capacity', 'capacity-chat', 'generic', 'generic-chat'].map(name => [name, 'gemini-fixture-' + name])
 );
 const evidence = (reason, hint, { httpStatus = 429, rpcCode = 429, rpcStatus = 'RESOURCE_EXHAUSTED' } = {}) => ({
   upstream_http_status: httpStatus,
@@ -52,6 +52,7 @@ function rpc(code, status, reason) {
 test('direct 429 carries scoped evidence across the real HTTP, pool and generation paths', { timeout: 20_000 }, async t => {
   const calls = [];
   const allCalls = [];
+  const mixedCallTimes = [];
   let startFirst;
   const firstStarted = new Promise(resolve => { startFirst = resolve; });
   let startRace;
@@ -65,14 +66,44 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     const account = req.headers.authorization === 'Bearer fixture-upstream-A' ? 'A' : 'B';
     allCalls.push(req.url);
     if (req.url.includes('fetchAvailableModels')) {
-      const supported = account === 'A' ? Object.values(models).filter(model => model !== models.generic) : [models.rotate, models.generic];
+      const supported = account === 'A' ? Object.values(models).filter(model => model !== models.generic) : [models.rotate, models.generic, models['ambiguous-chat'], models['ambiguous-responses']];
       return send(res, 200, { models: Object.fromEntries(supported.map(model => [model, { quotaInfo: { remainingFraction: 1 } }])) });
     }
     if (req.url.includes('retrieveUserQuotaSummary')) return send(res, 200, {});
     if (!req.url.includes('streamGenerateContent')) return send(res, 404, {});
     const { model } = body;
     const count = calls.filter(call => call.model === model).length + 1;
-    calls.push({ model, account });
+    calls.push({ model, account, request: body.request });
+    if (model === models.structure) {
+      const receipt = body.request.contents.flatMap(item => item.parts).find(part => part.functionResponse);
+      const decl = body.request.tools?.flatMap(tool => tool.functionDeclarations)
+        .find(tool => tool.name.includes('fixture_lookup'));
+      const args = decl?.parameters?.properties?.argumentsJson
+        ? { argumentsJson: '{}', toolSummary: 'Fixture lookup' } : { toolSummary: 'Fixture lookup' };
+      const part = decl && !receipt
+        ? { functionCall: { id: 'call-structure', name: decl.name, args }, thoughtSignature: 'fixture-call-signature' }
+        : { text: 'fixture success' };
+      return send(res, 200, { candidates: [{ content: { parts: [part] }, finishReason: 'STOP' }] });
+    }
+    if (model === models['ambiguous-responses'] && count === 1) {
+      return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', 'PRIVATE_UNKNOWN_CATEGORY'), '75');
+    }
+    if (model === models['ambiguous-chat'] && count === 1) {
+      res.writeHead(429, { 'content-type': 'text/plain' });
+      return res.end('PRIVATE_PROVIDER_MESSAGE: prompt is too long');
+    }
+    if ([models['ambiguous-chat'], models['ambiguous-responses']].includes(model)) {
+      return send(res, 200, { candidates: [{ content: { parts: [{ text: 'fixture success' }] }, finishReason: 'STOP' }] });
+    }
+    if (model === 'gemini-fixture-mixed-refusal') {
+      mixedCallTimes.push(performance.now());
+      if (req.url.startsWith('/first/')) {
+        const first = rpc(429, 'RESOURCE_EXHAUSTED', 'RATE_LIMIT_EXCEEDED');
+        first.error.details.push({ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '0.125s' });
+        return send(res, 429, { response: first });
+      }
+      return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', 'PRIVATE_UNKNOWN_CATEGORY'), '0');
+    }
     if (req.url.startsWith('/first/')) return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', 'RATE_LIMIT_EXCEEDED'), '0');
     if (req.url.startsWith('/second/')) return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', 'QUOTA_EXHAUSTED'), secondsHint);
     if (model === models.retry) {
@@ -102,7 +133,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
       if (first) startFirst();
       if (count === 2) startRace();
       await (first ? bothStarted : secondReleased);
-      return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', first ? 'RATE_LIMIT_EXCEEDED' : 'CAPACITY_EXHAUSTED'), secondsHint);
+      return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', first ? 'RATE_LIMIT_EXCEEDED' : 'CONCURRENT_REQUESTS_EXCEEDED'), secondsHint);
     }
     if (model === models.rotate) {
       return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', count === 1 ? 'RATE_LIMIT_EXCEEDED' : 'QUOTA_EXHAUSTED'),
@@ -153,10 +184,10 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
 
   const responseBody = (model, input = 'fixture request') => ({ model, input, stream: true });
   const chatBody = model => ({ model, messages: [{ role: 'user', content: 'fixture request' }], stream: true });
-  async function post(body, { route = 'responses', key = owner, retryId, session = 'fixture-session' } = {}) {
+  async function post(body, { route = 'responses', key = owner, retryId, session = 'fixture-session', label = 'local-fixture' } = {}) {
     const response = await fetch(`${target}/v1/${route}`, {
       method: 'POST', body: JSON.stringify(body),
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key, 'x-session-id': session,
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key, 'x-session-id': session, 'x-client-id': label,
         ...(retryId ? { 'x-agy-retry-id': retryId } : {}) }
     });
     const text = await response.text();
@@ -229,22 +260,44 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.ok(!JSON.stringify(log).includes(retryId));
   });
 
-  await t.test('Responses keeps HTTP 429 JSON and distinguishes default cooldown from upstream header', async () => {
+  await t.test('generic RPC exhaustion keeps first evidence without inventing an account cooldown', async () => {
     const body = responseBody(models.sparse);
     const reply = await post(body);
     assert.equal(reply.response.status, 429);
     assert.match(reply.response.headers.get('content-type'), /application\/json/);
-    assert.equal(reply.response.headers.get('retry-after'), '60');
-    assert.equal(reply.error.resets_in_seconds, 60);
+    assert.equal(reply.response.headers.get('retry-after'), null);
     const first = evidence(undefined, undefined, { rpcCode: 8 });
-    assert.deepEqual(safeFields(reply.error), { error_source: 'upstream', ...first, first_upstream_429: first, local_cooldown_seconds: 60 });
-    const start = allCalls.length;
-    local(await post(body, { retryId: reply.error.retry_id }), first);
-    assert.deepEqual(allCalls.slice(start), []);
-    const log = await rows(models.sparse, 2);
-    assert.deepEqual(log.find(row => row.upstream429Count === 1).rateLimit, safeFields(reply.error));
-    assert.equal(log.find(row => row.upstream429Count === 0).upstreamGenerationAttempts, 0);
+    assert.deepEqual(safeFields(reply.error), { error_source: 'upstream', ...first, first_upstream_429: first });
+    assert.equal(reply.error.retry_id, undefined);
+    const [log] = await rows(models.sparse, 1);
+    assert.deepEqual(log.rateLimit, safeFields(reply.error));
+    assert.equal(log.upstreamGenerationAttempts, 1);
   });
+
+  for (const [name, route, bodyFor] of [
+    ['ambiguous-chat', 'chat/completions', chatBody],
+    ['ambiguous-responses', 'responses', responseBody]
+  ]) {
+    await t.test(`${route} stops the first ambiguous 429 with two available accounts and allows later success`, async () => {
+      const model = models[name];
+      const body = bodyFor(model);
+      const hdr = route === 'responses' ? '75' : undefined;
+      const fields = route === 'responses' ? evidence(undefined, hdr) : evidence(undefined, hdr, { rpcCode: null, rpcStatus: null });
+      const reply = await post(body, { route });
+      assert.equal(reply.response.status, route === 'responses' ? 429 : 200);
+      assert.equal(reply.error.status, 429);
+      assert.equal(reply.response.headers.get('retry-after'), hdr ?? null);
+      assert.deepEqual(safeFields(reply.error), { error_source: 'upstream', ...fields, first_upstream_429: fields });
+      assert.equal(reply.error.retry_id, undefined);
+      assert.equal(calls.filter(call => call.model === model).length, 1);
+      const next = await post(body, { route });
+      assert.equal(next.error, undefined);
+      assert.match(next.text, /fixture success/);
+      const first = (await rows(model, 2)).find(row => row.status === 429);
+      assert.equal(first.upstreamGenerationAttempts, 1);
+      assert.equal(first.upstream429Count, 1);
+    });
+  }
 
   await t.test('same-account endpoint fallback keeps the first upstream refusal', async () => {
     const { DirectAntigravityProvider } = require('../src/direct-provider');
@@ -265,12 +318,31 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.deepEqual(allCalls.slice(start), ['/first/v1internal:streamGenerateContent?alt=sse', '/second/v1internal:streamGenerateContent?alt=sse']);
   });
 
+  await t.test('waits for a confirmed 429 then stops on an unattributed 429 without replacing the first refusal', async () => {
+    const { DirectAntigravityProvider } = require('../src/direct-provider');
+    const { normalizeResponses } = require('../src/protocol');
+    const { clientError } = require('../src/client-error');
+    const provider = new DirectAntigravityProvider({ fetchImpl: fetch, localAuth: null, accessToken: 'fixture-upstream-A',
+      projectId: 'fixture-upstream-project', maxRetries: 1 });
+    provider.baseUrls = () => [base + '/first', base + '/second', base + '/unused'];
+    const start = allCalls.length;
+    await assert.rejects(provider.send(normalizeResponses({ input: 'fixture' }), 'gemini-fixture-mixed-refusal'), error => {
+      assert.equal(error.accountRateLimit, false);
+      assert.deepEqual(safeFields(clientError(error)), {
+        error_source: 'upstream', ...evidence(undefined, '0'),
+        first_upstream_429: evidence('RATE_LIMIT_EXCEEDED')
+      });
+      return true;
+    });
+    assert.deepEqual(allCalls.slice(start), ['/first/v1internal:streamGenerateContent?alt=sse', '/second/v1internal:streamGenerateContent?alt=sse']);
+    assert.ok(mixedCallTimes[1] - mixedCallTimes[0] >= 120);
+  });
+
   await t.test('a malformed date and unrecognized identifiers are omitted; a valid date survives an embedded 429', async () => {
     const invalid = await post(responseBody(models.invalid));
     const minimal = evidence(undefined, undefined, { rpcCode: null, rpcStatus: null });
     assert.deepEqual(safeFields(invalid.error), {
-      error_source: 'upstream', ...minimal, first_upstream_429: minimal,
-      local_cooldown_seconds: invalid.error.resets_in_seconds
+      error_source: 'upstream', ...minimal, first_upstream_429: minimal
     });
     assert.equal(invalid.response.status, 429);
     const embedded = await post(responseBody(models.embedded));
@@ -278,31 +350,24 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.equal(embedded.events.at(-1).type, 'response.failed');
     const first = evidence(undefined, dateHint, { httpStatus: 200, rpcCode: 8 });
     assert.deepEqual(safeFields(embedded.error), {
-      error_source: 'upstream', ...first, first_upstream_429: first,
-      local_cooldown_seconds: embedded.error.resets_in_seconds
+      error_source: 'upstream', ...first, first_upstream_429: first
     });
     assert.deepEqual((await rows(models.embedded, 1))[0].rateLimit, safeFields(embedded.error));
-    const start = allCalls.length;
-    local(await post(responseBody(models.invalid), { retryId: embedded.error.retry_id }));
-    assert.deepEqual(allCalls.slice(start), []);
+    assert.ok(embedded.error.resets_in_seconds > 60);
+    assert.equal(embedded.error.retry_id, undefined);
   });
 
-  await t.test('malformed HTTP weekday cannot set the retry or account cooldown', async () => {
+  await t.test('malformed HTTP weekday cannot invent retry or account timing', async () => {
     const model = models['wrong-date'];
     const body = responseBody(model);
     const reply = await post(body);
     assert.equal(reply.response.status, 429);
-    assert.equal(reply.response.headers.get('retry-after'), '60');
-    assert.equal(reply.error.local_cooldown_seconds, 60);
-    assert.equal(reply.error.resets_in_seconds, 60);
+    assert.equal(reply.response.headers.get('retry-after'), null);
+    assert.equal(reply.error.local_cooldown_seconds, undefined);
+    assert.equal(reply.error.resets_in_seconds, undefined);
     assert.equal(reply.error.upstream_retry_after, undefined);
     assert.equal(reply.error.first_upstream_429.upstream_retry_after, undefined);
-    const start = allCalls.length;
-    const later = await post(body, { retryId: reply.error.retry_id });
-    local(later, evidence(undefined, undefined, { rpcCode: 8 }));
-    assert.ok(later.error.local_cooldown_seconds <= 60);
-    assert.deepEqual(allCalls.slice(start), []);
-    const log = (await rows(model, 2)).find(row => row.upstream429Count === 1);
+    const [log] = await rows(model, 1);
     assert.equal(log.upstream429.retryAfter, null);
     assert.equal(log.upstreamFailures[0].retryAfter, null);
     assert.equal(log.upstreamGenerationAttempts, 1);
@@ -345,7 +410,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     const first = await firstResponse.finally(releaseSecond);
     const second = await secondResponse;
     const firstEvidence = evidence('RATE_LIMIT_EXCEEDED', secondsHint);
-    const secondEvidence = evidence('CAPACITY_EXHAUSTED', secondsHint);
+    const secondEvidence = evidence('CONCURRENT_REQUESTS_EXCEEDED', secondsHint);
     assert.deepEqual(first.error.first_upstream_429, firstEvidence);
     assert.deepEqual(second.error.first_upstream_429, secondEvidence);
     const start = allCalls.length;
@@ -375,6 +440,98 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.equal(initial.upstreamGenerationAttempts, 2);
     assert.equal(initial.upstream429.details[0].reason, 'RATE_LIMIT_EXCEEDED');
     assert.deepEqual(initial.rateLimit, safeFields(reply.error));
+  });
+
+  await t.test('protocol routes preserve instruction order and tool receipts independently of client labels', async () => {
+    const model = models.structure;
+    const tool = { name: 'fixture_lookup', description: 'Look up the fixture.', parameters: { type: 'object', properties: {} } };
+    const system = { role: 'system', content: 'SYS_FIXTURE  keep this spacing.' };
+    const developer = { role: 'developer', content: 'DEV_FIXTURE  retain tool association.' };
+    const user = { role: 'user', content: 'Run the fixture.' };
+    const route = 'chat/completions';
+    const fixtureRequests = () => calls.filter(call => call.model === model).map(call => call.request);
+    const systemText = request => request.systemInstruction.parts.map(part => part.text).join('\n');
+    const assertInstructions = (request, topLevel = '') => {
+      const text = systemText(request);
+      assert.equal(text.split(system.content).length, 2);
+      assert.equal(text.split(developer.content).length, 2);
+      assert.ok(text.indexOf(system.content) < text.indexOf(developer.content));
+      if (topLevel) assert.ok(text.startsWith(topLevel + '\n\n'));
+    };
+    const assertReceipt = request => {
+      const parts = request.contents.flatMap(item => item.parts);
+      const call = parts.find(part => part.functionCall);
+      const receipt = parts.find(part => part.functionResponse);
+      assert.equal(call.functionCall.id, 'call-structure');
+      assert.equal(receipt.functionResponse.id, 'call-structure');
+      assert.match(JSON.stringify(receipt.functionResponse), /fixture receipt/);
+    };
+
+    const chat = { model, messages: [system, developer, user], tools: [{ type: 'function', function: tool }] };
+    const a = await post(chat, { route, label: 'fixture-alpha' });
+    const b = await post(chat, { route, label: 'fixture-beta' });
+    assert.equal(a.response.status, 200);
+    assert.equal(b.response.status, 200);
+    const first = fixtureRequests();
+    assert.deepEqual(first[0].systemInstruction, first[1].systemInstruction);
+    assert.deepEqual(first[0].contents, first[1].contents);
+    assertInstructions(first[0]);
+    const assistant = JSON.parse(a.text).choices[0].message;
+    const chatNext = await post({ ...chat, messages: [...chat.messages, assistant,
+      { role: 'tool', tool_call_id: assistant.tool_calls[0].id, content: 'fixture receipt' }] }, { route, label: 'fixture-alpha' });
+    assert.equal(chatNext.response.status, 200);
+    assert.match(chatNext.text, /fixture success/);
+    const chatWire = fixtureRequests().at(-1);
+    assertInstructions(chatWire);
+    assertReceipt(chatWire);
+
+    const instructions = 'TOP_FIXTURE_FIRST';
+    const responseInput = [system, developer, user];
+    const responseTools = [{ type: 'function', ...tool }];
+    const firstResponse = await post({ model, input: responseInput, instructions, tools: responseTools }, { label: 'fixture-alpha' });
+    assert.equal(firstResponse.response.status, 200);
+    assertInstructions(fixtureRequests().at(-1), instructions);
+    const parent = JSON.parse(firstResponse.text);
+    const callId = parent.output.find(item => item.type === 'function_call').call_id;
+    const nextInstructions = 'TOP_FIXTURE_NEXT';
+    const next = await post({ model, previous_response_id: parent.id, instructions: nextInstructions, tools: responseTools,
+      input: [system, developer, { type: 'function_call_output', call_id: callId, output: 'fixture receipt' }] }, { label: 'fixture-alpha' });
+    assert.equal(next.response.status, 200);
+    assert.match(next.text, /fixture success/);
+    const responseWire = fixtureRequests().at(-1);
+    assertInstructions(responseWire, nextInstructions);
+    assert.ok(!systemText(responseWire).includes(instructions));
+    assertReceipt(responseWire);
+
+    const { normalizeChat, normalizeResponses } = require('../src/protocol');
+    const expected = [system, developer].map(({ role, content }) => ({ role, text: content }));
+    assert.deepEqual(normalizeChat(chat).instructionMessages, expected);
+    assert.deepEqual(normalizeResponses({ input: responseInput }).instructionMessages, expected);
+  });
+
+  await t.test('unknown and conflicting input shapes get a 400 before generation or cooldown', async () => {
+    const model = models.structure;
+    const start = allCalls.length;
+    for (const [route, payload, code] of [
+      ['chat/completions', { messages: {} }, 'invalid_request_error'],
+      ['chat/completions', { messages: [{ role: 'unknown', content: 'fixture' }] }, 'invalid_message_role'],
+      ['chat/completions', { messages: [{ role: 'system', content: [{ type: 'image_url', image_url: 'https://example.invalid/image' }] }] }, 'unsupported_instruction_content'],
+      ['chat/completions', { messages: [{ role: 'tool', content: 'fixture' }] }, 'invalid_tool_result'],
+      ['responses', { instructions: { text: 'fixture' }, input: 'fixture' }, 'invalid_request_error'],
+      ['responses', { input: [{ role: 'developer', content: [{ type: 'input_text', text: 'one', content: 'two' }] }] }, 'unsupported_instruction_content'],
+      ['responses', { input: [{ type: 'function_call', role: 'developer', call_id: 'fixture' }] }, 'unsupported_instruction_content'],
+      ['responses', { input: [{ type: 'future_item', value: 'fixture' }] }, 'unsupported_input_item'],
+      ['responses', { input: [{ type: 'message', role: 'unknown', content: 'fixture' }] }, 'invalid_message_role'],
+      ['responses', { input: [{ type: 'input_image', role: 'user', image_url: 'https://example.invalid/fixture.png' }] }, 'invalid_message_role']
+    ]) {
+      const reply = await post({ model, ...payload }, { route, label: 'fixture-alpha' });
+      assert.equal(reply.response.status, 400, reply.text);
+      assert.equal(reply.error.code, code);
+    }
+    assert.deepEqual(allCalls.slice(start), []);
+    const next = await post({ model, input: 'Continue the fixture.' });
+    assert.equal(next.response.status, 200);
+    assert.match(next.text, /fixture success/);
   });
 
   await t.test('capacity and generic 503 retain existing behavior, including later local cooldown', async () => {

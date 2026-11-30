@@ -246,6 +246,32 @@ function textFromContent(content, protocol) {
   return parts.filter(Boolean).join('\n');
 }
 
+// Cloud Code has a text systemInstruction slot. Do not silently drop media,
+// tool calls or conflicting text fields in an instruction message.
+function instructionText(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) throw invalidInstructionContent();
+  return content.map(block => {
+    if (typeof block === 'string') return block;
+    if (!block || typeof block !== 'object'
+      || (block.type != null && !['text', 'input_text', 'output_text'].includes(block.type))) {
+      throw invalidInstructionContent();
+    }
+    const text = block.text ?? block.content;
+    if (typeof text !== 'string' || (block.text != null && block.content != null && block.text !== block.content)) {
+      throw invalidInstructionContent();
+    }
+    return text;
+  }).filter(Boolean).join('\n');
+}
+
+function invalidInstructionContent() {
+  return new GatewayError('system/developer 消息只支持可保真转换的文本内容。', {
+    code: 'unsupported_instruction_content', status: 400
+  });
+}
+
 // Keep the client namespace separate on the wire. The internal key is stable
 // across declaration order and cannot collide with a flat tool: flat names
 // beginning with this prefix are escaped with the same injective encoding.
@@ -570,13 +596,31 @@ function* normalizeAnthropicSteps(payload, compiler = compileSchema) {
   };
 }
 
+const CHAT_MESSAGE_ROLES = new Set(['system', 'developer', 'user', 'assistant', 'tool']);
+
 function* normalizeChatSteps(payload, compiler = compileSchema) {
   const messages = [];
-  const systemParts = [];
-  for (const message of payload.messages || []) {
+  const instructionMessages = [];
+  const input = payload.messages ?? [];
+  if (!Array.isArray(input)) {
+    throw new GatewayError('Chat messages 必须是消息数组。', { code: 'invalid_request_error', status: 400 });
+  }
+  for (const message of input) {
+    if (!message || !CHAT_MESSAGE_ROLES.has(message.role)) {
+      throw new GatewayError('Chat 消息缺少受支持的 role。', { code: 'invalid_message_role', status: 400 });
+    }
+    if (message.tool_calls != null && (!Array.isArray(message.tool_calls) || (message.role !== 'assistant' && message.tool_calls.length))) {
+      throw new GatewayError('Chat tool_calls 必须位于 assistant 消息中并使用数组。', { code: 'invalid_tool_calls', status: 400 });
+    }
+    if (message.role === 'system' || message.role === 'developer') {
+      instructionMessages.push({ role: message.role, text: instructionText(message.content) });
+      continue;
+    }
+    if (message.role === 'tool' && (typeof message.tool_call_id !== 'string' || !message.tool_call_id.trim())) {
+      throw new GatewayError('Chat 工具回执必须提供非空字符串 tool_call_id。', { code: 'invalid_tool_result', status: 400 });
+    }
     const text = textFromContent(message.content, 'chat');
-    if (message.role === 'system' || message.role === 'developer') systemParts.push(text);
-    else if (message.role === 'tool') messages.push({
+    if (message.role === 'tool') messages.push({
       role: 'user',
       text: `[CLIENT_TOOL_RESULT id=${message.tool_call_id || ''}]\n${text}`,
       parts: [toolResultPart(message.tool_call_id, text, message.name, message.is_error === true, internalPartsFromContent(message.content, 'chat').filter((part) => part.type === 'media'))]
@@ -586,6 +630,13 @@ function* normalizeChatSteps(payload, compiler = compileSchema) {
       const parts = internalPartsFromContent(message.content, 'chat');
       if (Array.isArray(message.tool_calls)) {
         for (const call of message.tool_calls) {
+          if (!call || typeof call.id !== 'string' || !call.id.trim()
+            || typeof call.function?.name !== 'string' || !call.function.name.trim()
+            || (call.type != null && call.type !== 'function')) {
+            throw new GatewayError('Chat 工具调用必须提供受支持的类型、非空字符串 ID 和函数名。', {
+              code: 'invalid_tool_calls', status: 400
+            });
+          }
           combined += `\n[ASSISTANT_TOOL_CALL id=${call.id || ''} name=${call.function?.name || ''}]\n${call.function?.arguments || '{}'}`;
           parts.push(toolCallPart(call.id, call.function?.name, parseJsonValue(call.function?.arguments), readThoughtSignature(call)));
         }
@@ -594,7 +645,7 @@ function* normalizeChatSteps(payload, compiler = compileSchema) {
     }
   }
   return {
-    protocol: 'chat', model: payload.model, system: systemParts.join('\n'), messages,
+    protocol: 'chat', model: payload.model, system: instructionMessages.map(item => item.text).join('\n'), instructionMessages, messages,
     ...(payload.max_completion_tokens != null ? { completionBudgetNeedsCatalog: true } : {}),
     tools: yield* requestToolsSteps(payload, 'chat', compiler), toolChoice: payload.tool_choice,
     generationConfig: generationConfigFrom(payload),
@@ -659,6 +710,9 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
   if (payload.parallel_tool_calls != null && typeof payload.parallel_tool_calls !== 'boolean') {
     throw new GatewayError('parallel_tool_calls 必须是布尔值。', { code: 'invalid_request_error', status: 400 });
   }
+  if (payload.instructions != null && typeof payload.instructions !== 'string') {
+    throw new GatewayError('Responses instructions 必须是字符串。', { code: 'invalid_request_error', status: 400 });
+  }
   const toolChoice = responseToolChoice(payload.tool_choice);
   const tools = yield* requestToolsSteps({ ...payload, tool_choice: toolChoice }, 'responses', compiler);
   const messages = previousTranscript ? previousTranscript.messages.map((item) => ({ ...item, parts: item.parts ? item.parts.map((part) => ({ ...part })) : undefined })) : [];
@@ -678,7 +732,7 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
       messages.splice(index, 1);
     } else index++;
   }
-  const input = typeof payload.input === 'string' ? [{ role: 'user', content: payload.input }] : (payload.input || []);
+  const input = typeof payload.input === 'string' ? [{ role: 'user', content: payload.input }] : (payload.input ?? []);
   if (!Array.isArray(input)) throw new GatewayError('Responses input 必须是文本或输入项数组。', { code: 'unsupported_input_item', status: 400 });
   const incomingInstructions = [];
   const responseReceipts = previousTranscript ? [] : undefined;
@@ -686,18 +740,23 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
   for (const [index, item] of input.entries()) {
     // Opaque provider reasoning is not user task content and cannot supply
     // trusted Google signatures; native history restores its own provenance.
-    if (item?.type === 'reasoning') continue;
+    if (item?.type === 'reasoning' && item.role == null) continue;
     if (item?.type != null && !RESPONSE_INPUT_TYPES.has(item.type)) throw new GatewayError(`不支持此 Responses 输入项类型: ${String(item.type)}。请发送完整的受支持内容。`, {
       code: 'unsupported_input_item', status: 400
     });
+    if (['system', 'developer'].includes(item?.role)) {
+      if (item.type != null && item.type !== 'message') throw invalidInstructionContent();
+      incomingInstructions.push({ role: item.role, text: instructionText(item.content),
+        ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}) });
+      if (index === leadingCount) leadingCount++;
+      continue;
+    }
+    if (item?.role != null && (item.type != null && item.type !== 'message')) {
+      throw new GatewayError('Responses 消息的 role 与输入项类型不兼容。', { code: 'invalid_message_role', status: 400 });
+    }
     const topLevelMedia = mediaPartFromBlock(item, 'responses');
     if (typeof item === 'string') messages.push({ role: 'user', text: item });
     else if (topLevelMedia) messages.push({ role: 'user', text: '', parts: [topLevelMedia] });
-    else if (['system', 'developer'].includes(item?.role)) {
-      incomingInstructions.push({ role: item.role, text: textFromContent(item.content, 'responses'),
-        ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}) });
-      if (index === leadingCount) leadingCount++;
-    }
     else if (item?.type === 'compaction') {
       const summary = typeof item.summary === 'string' && item.summary.trim()
         ? item.summary.trim()
@@ -715,11 +774,16 @@ function* normalizeResponsesSteps(payload, previousTranscript, compiler = compil
         });
       }
     }
-    else if (item?.type === 'message' || item?.role) messages.push({
-      role: item.role || 'user',
-      text: textFromContent(item.content, 'responses'),
-      parts: internalPartsFromContent(item.content, 'responses', { responseReceipts })
-    });
+    else if (item?.type === 'message' || item?.role) {
+      if (item.role !== 'user' && item.role !== 'assistant') {
+        throw new GatewayError('Responses 消息的 role 与输入项类型不兼容。', { code: 'invalid_message_role', status: 400 });
+      }
+      messages.push({
+        role: item.role,
+        text: textFromContent(item.content, 'responses'),
+        parts: internalPartsFromContent(item.content, 'responses', { responseReceipts })
+      });
+    }
     else if (item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output' || item?.type === 'computer_call_output') {
       const part = toolOutputPart(item, 'responses', responseReceipts);
       messages.push({

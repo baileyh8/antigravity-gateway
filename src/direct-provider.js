@@ -30,7 +30,7 @@ const { nativeSchema } = require('./agy-request-profile');
 const { cleanToolSchema } = require('./legacy-tool-schema');
 const { CAPTURED_MODEL, nativeRetryDecision, nativeRetryDelayMs, retryInfoMs } = require('./agy-retry-policy');
 const { GatewayError, upstreamTermination, validateToolChoice, readThoughtSignature, toolNarrationInstruction } = require('./protocol');
-const { isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure, safeRetryAfter } = require('./agy-upstream-error');
+const { isModelCapacityFailure, hasAccountRateLimitEvidence, upstreamError, selectGenerationFailure, safeRetryAfter } = require('./agy-upstream-error');
 const { requestContext, observeUpstream429, recordUpstreamFailure, recordConversionSummary } = require('./request-log');
 const { hasToolResultHistory } = require('./tool-history');
 
@@ -55,8 +55,8 @@ const NATIVE_HTTP_ERROR_STATUSES = new Set([400, 429, 500, 502, 503, 504]);
 const NATIVE_CHECKPOINT_RETRY_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 class DirectProviderError extends Error {
-  constructor(message, { code = 'direct_provider_error', status = 502, details, cause, retryAfterMs, upstream429, firstUpstream429 } = {}) {
-    const contextExceeded = code === 'direct_upstream_error'
+  constructor(message, { code = 'direct_provider_error', status = 502, details, cause, retryAfterMs, upstream429, firstUpstream429, accountRateLimit } = {}) {
+    const contextExceeded = status !== 429 && code === 'direct_upstream_error'
       && /context_(?:length|window)_exceeded|input token count exceeds the maximum|maximum context length is \d+ tokens|prompt is too long/i
         .test(`${message} ${details || ''}`);
     super(contextExceeded ? '上下文超过模型输入上限，请压缩会话后重试。' : message, { cause });
@@ -70,6 +70,7 @@ class DirectProviderError extends Error {
       this.upstream429 = upstream429;
       this.firstUpstream429 = firstUpstream429;
     }
+    if (accountRateLimit !== undefined) this.accountRateLimit = accountRateLimit;
   }
 }
 
@@ -472,6 +473,7 @@ async function consumeUpstreamValue(value, state, onDelta, onThinkingDelta, resp
     recordUpstreamFailure(response || { status: 200 }, details);
     throw new DirectProviderError('Antigravity 直连上游返回错误。', {
       code: 'direct_upstream_error', status, details, ...rateLimit,
+      accountRateLimit: status === 429 ? hasAccountRateLimitEvidence(rpcError) : undefined,
       retryAfterMs: Math.max(retryInfoMs(status, details), response ? retryAfterMs(response, 0, 0) : 0)
     });
   }
@@ -1193,7 +1195,7 @@ class DirectAntigravityProvider {
     capacityFailure = undefined;
     requestRounds:
     for (let retry = 0; retry <= retryLimit(); retry += 1) {
-      for (const base of bases) {
+      for (const [baseIndex, base] of bases.entries()) {
         let candidate;
         try {
           candidate = await attempt(base, false);
@@ -1215,11 +1217,20 @@ class DirectAntigravityProvider {
         }
         let text, rateLimit;
         try { text = await readBody(candidate); }
+        catch (error) {
+          if (candidate.status !== 429 || signal?.aborted) throw error;
+          // The HTTP refusal was already observed. A broken error body cannot
+          // establish account quota or turn that refusal into transport failover.
+        }
         finally { if (candidate.status === 429) rateLimit = observe429(candidate, text); }
         const detail = upstreamErrorMessage(text);
-        lastFailure = { response: candidate, status: candidate.status, detail, diagnostic: redact(text), rateLimit };
+        const rejected = candidate.status === 429;
+        const accountRateLimit = rejected ? hasAccountRateLimitEvidence(upstreamError(text)) : undefined;
+        const headerWaitMs = rejected ? retryAfterMs(candidate, 0, 0) : 0;
+        const upstreamWaitMs = rejected ? Math.max(headerWaitMs, retryInfoMs(429, text)) : 0;
+        lastFailure = { response: candidate, status: candidate.status, detail, diagnostic: redact(text), rateLimit, accountRateLimit, upstreamWaitMs };
         if (isModelCapacityFailure(candidate.status, text)) capacityFailure = lastFailure;
-        recordUpstreamFailure(candidate, text, bases.indexOf(base) + 1);
+        recordUpstreamFailure(candidate, text, baseIndex + 1);
         const decision = nativeRetry ? nativeRetryDecision(candidate.status, text) : null;
         if (!decision) nativeRetry = false;
         // Captured alternating 503 / response-read failures share one native
@@ -1239,21 +1250,19 @@ class DirectAntigravityProvider {
         } else if (native.checkpoint && NATIVE_CHECKPOINT_RETRY_STATUSES.has(candidate.status)) {
           retryStepPending = true;
         }
-        // An unspecified exhaustion is not evidence that another endpoint or
-        // account can serve this payload. Return it once and let the caller
-        // observe the cooldown instead of amplifying a single rejected request.
+        // Unattributed 429s stop before endpoint failover or another retry.
+        // Timing is a backoff hint and does not identify the account as limited.
         if (isModelCapacityFailure(candidate.status, text)
-          || isUnspecifiedResourceExhaustion(candidate.status, text)
-          || (candidate.status === 429 && Math.max(retryAfterMs(candidate, 0, 0), retryInfoMs(429, text)) > 30_000)) {
+          || (rejected && (!accountRateLimit || upstreamWaitMs > 30_000))) {
           break requestRounds;
         }
-        lastFailure.nativeMinimumMs = decision?.minimumMs || 0;
+        lastFailure.nativeMinimumMs = Math.max(decision?.minimumMs || 0, upstreamWaitMs);
         const retryable = decision ? decision.retryable : candidate.status === 429 || candidate.status >= 500;
         if (!retryable) {
           throw new DirectProviderError(detail ? `Antigravity 上游请求失败：${detail}` : 'Antigravity 上游请求失败。', {
             code: 'direct_upstream_error', status: candidate.status, details: decision || candidate.status === 429 ? redact(text) : detail,
-            ...rateLimit,
-            retryAfterMs: candidate.status === 429 ? Math.max(retryAfterMs(candidate, 0, 0), retryInfoMs(429, text)) : undefined
+            ...rateLimit, accountRateLimit,
+            retryAfterMs: rejected ? upstreamWaitMs : undefined
           });
         }
         // Captured native HTTP failures retry the same endpoint. Do not add an
@@ -1262,12 +1271,13 @@ class DirectAntigravityProvider {
         if (nativeRetry) break;
         // Explicit legacy configuration, unobserved statuses and other models
         // retain daily -> normal failover, including transient HTTP 429.
+        if (upstreamWaitMs > 0 && baseIndex + 1 < bases.length) await waitForRetry(upstreamWaitMs, signal);
       }
       if (nativeRetry && !native.checkpoint && nativeFailures >= 9) break;
       if (retry < retryLimit()) {
         const delay = nativeRetry
           ? nativeRetryDelayMs(native.checkpoint ? retry : nativeFailures - 1, { checkpoint: native.checkpoint, minimumMs: lastFailure?.nativeMinimumMs })
-          : retryAfterMs(lastFailure?.response, retry, this.retryBaseMs);
+          : Math.max(lastFailure?.upstreamWaitMs || 0, retryAfterMs(lastFailure?.response, retry, this.retryBaseMs));
         await waitForRetry(delay, signal);
       }
     }
@@ -1277,10 +1287,10 @@ class DirectAntigravityProvider {
       const detail = lastFailure?.detail || '';
       throw new DirectProviderError(detail ? `Antigravity 上游请求失败：${detail}` : 'Antigravity 上游请求失败。', {
         code: 'direct_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || detail,
-        ...lastFailure?.rateLimit,
-        retryAfterMs: lastFailure?.status === 429 || isModelCapacityFailure(lastFailure?.status, lastFailure?.diagnostic)
-          ? Math.max(retryAfterMs(lastFailure.response, 0, 0), retryInfoMs(lastFailure.status, lastFailure.diagnostic))
-            || (lastFailure.status === 503 ? 60_000 : 0)
+        ...lastFailure?.rateLimit, accountRateLimit: lastFailure?.accountRateLimit,
+        retryAfterMs: lastFailure?.status === 429 ? lastFailure.upstreamWaitMs
+          : isModelCapacityFailure(lastFailure?.status, lastFailure?.diagnostic)
+            ? Math.max(retryAfterMs(lastFailure.response, 0, 0), retryInfoMs(lastFailure.status, lastFailure.diagnostic)) || 60_000
           : undefined
       });
     }

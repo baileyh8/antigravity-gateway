@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 缺少结构化账号限流证据的生成 429 立即返回，保留安全首错和有效退避，不换入口或账号，不给账号加冷却。
+- A generation 429 without structured account throttling evidence returns the safe first error and valid backoff before endpoint or account failover, with no account cooldown.
+- Chat Completions 和 Responses 在转发前校验消息结构。保留文本指令顺序、工具 ID 和回执对应关系，无法保真转换的指令返回结构化 400。
+- Chat Completions and Responses validate message shapes before forwarding. Text instruction order and tool receipt IDs are preserved. Instruction shapes that cannot be translated losslessly return a structured 400.
+
 - Chat SSE 和 Responses 保留当次及同账号、同模型首个上游 429 的脱敏证据。错误来源、上游 `Retry-After` 和本地剩余冷却各有独立字段。相同请求可回传网关签发的 `retry_id`，在原冷却仍适用时取得首因。
 - Preserve safe evidence for the current and first upstream 429 on the same account and model in Chat SSE and Responses. The source, upstream `Retry-After`, and local cooldown each have their own field. Clients can replay a gateway-issued `retry_id` on the same request while its original cooldown still applies.
 - 上游 HTTP 200 流内的数字 RPC code 8 按限流投影，保留原 HTTP 状态和 SSE 终止事件。调度与诊断共用 `Retry-After` 校验。普通及容量 503 的对客消息与调试日志省略上游原文。

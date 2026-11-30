@@ -55,7 +55,7 @@ function fixture(t, definitions, behavior = {}) {
 test('429s expose the earliest usable account cooldown without promising a retry for unavailable models', async t => {
   const { DirectProviderError } = require('../src/direct-provider');
   const { pool, accounts } = fixture(t, [{}, {}], {
-    send: async () => { throw new DirectProviderError('Fixture upstream limit', {status: 429, code: 'direct_upstream_error'}); }
+    send: async () => { throw new DirectProviderError('Fixture upstream limit', { status: 429, code: 'direct_upstream_error', accountRateLimit: true }); }
   });
   const first = pool.entries.get(accounts[0].id);
   const second = pool.entries.get(accounts[1].id);

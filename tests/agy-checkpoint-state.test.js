@@ -7,6 +7,11 @@ const { CLAUDE_COMPACTION_PROFILE } = require('../src/agy-client-compaction');
 const model = 'gemini-3.8-flash-high', step = r => Number(r.requestId.split('/').at(-1));
 const reply = text => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { headers: { 'content-type': 'application/json' } });
 
+function qualified429() {
+  return Response.json({ error: { code: 429, status: 'RESOURCE_EXHAUSTED',
+    details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'RATE_LIMIT_EXCEEDED' }] } }, { status: 429 });
+}
+
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-checkpoint-state-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -26,7 +31,7 @@ for (const status of [400, 429, 500, 502, 503, 504]) {
   test(`terminal checkpoint ${status} records one error step, no partial summary and a new execution`, async t => {
     const f = fixture(t); await f.seed();
     await assert.rejects(f.send(f.provider(async () => new Response('controlled checkpoint failure', { status })), f.compact(), { auxiliaryScope: 'compaction' }), { status });
-    const failed = f.requests.slice(1); assert.equal(failed.length, status === 400 ? 1 : 4);
+    const failed = f.requests.slice(1); assert.equal(failed.length, status === 400 || status === 429 ? 1 : 4);
     assert.ok(failed.every(r => step(r) === 3 && r.request.labels.request_id === failed[0].request.labels.request_id));
     const resumed = await f.resume(); assert.equal(step(resumed), 5);
     assert.notEqual(resumed.request.labels.last_execution_id, failed[0].request.labels.last_execution_id);
@@ -40,7 +45,7 @@ for (const status of [400, 429, 500, 502, 503, 504]) {
 for (const status of [429, 500, 502, 503, 504]) {
   test(`checkpoint ${status} retry changes only timestamp and successful summary advances once`, async t => {
     const f = fixture(t); await f.seed(); let count = 0;
-    await f.send(f.provider(async () => { await new Promise(resolve => setTimeout(resolve, 3)); return ++count === 1 ? new Response('retry', { status }) : reply('Keep quartz.'); }), f.compact(), { auxiliaryScope: 'compaction' });
+    await f.send(f.provider(async () => { await new Promise(resolve => setTimeout(resolve, 3)); return ++count === 1 ? (status === 429 ? qualified429() : new Response('retry', { status })) : reply('Keep quartz.'); }), f.compact(), { auxiliaryScope: 'compaction' });
     const a = f.requests[1], b = f.requests[2], adjusted = structuredClone(b); adjusted.requestId = a.requestId;
     assert.deepEqual(adjusted, a); assert.notEqual(a.requestId, b.requestId); assert.equal(step(b), 3);
     await f.send(f.provider(async () => reply('quartz')), [{ role: 'user', text: '<CONTEXT_SUMMARY>\nKeep quartz.\n</CONTEXT_SUMMARY>' }]);

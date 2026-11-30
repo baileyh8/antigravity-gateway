@@ -44,9 +44,9 @@ function clientError(error) {
   }
   const rateLimit = rateLimitFields(error);
   const retry = error.rateLimitRetryId ? { retry_id: error.rateLimitRetryId } : {};
-  if (error.status === 429 && code === 'direct_upstream_error'
-    && (error.upstream429?.rpcStatus === 'RESOURCE_EXHAUSTED' || error.upstream429?.rpcCode === 8)) {
-    return { type: 'rate_limit_error', code: 'resource_exhausted', message,
+  if (error.status === 429 && code === 'direct_upstream_error' && error.upstream429) {
+    const exhausted = error.upstream429.rpcStatus === 'RESOURCE_EXHAUSTED' || error.upstream429.rpcCode === 8;
+    return { type: 'rate_limit_error', code: exhausted ? 'resource_exhausted' : code, message,
       gateway_code: code, status: 429, ...timing, ...rateLimit, ...retry };
   }
   return { type: seconds && error.status === 429 ? 'rate_limit_error' : code, code, message, ...timing, ...rateLimit, ...retry };

@@ -48,10 +48,11 @@ test('account pool and direct provider stop unspecified exhaustion across endpoi
   await assert.rejects(pool.send(normalized, model, {
     sessionId: 'synthetic-desktop-first-429',
     onAccountSelected: ({ accountId }) => selected.push(accountId)
-  }), error => error.status === 429 && error.retryAfterMs >= 59000
+  }), error => error.status === 429 && error.retryAfterMs === undefined
     && JSON.parse(error.details).error.status === 'RESOURCE_EXHAUSTED');
   assert.equal(posts, 1);
   assert.equal(selected.length, 1);
+  assert.ok([...pool.entries.values()].every(entry => entry.modelCooldowns.size === 0 && !entry.cooldownUntil));
 });
 
 test('typed capacity stops all endpoint/account retries and preserves healthy account state', async () => {

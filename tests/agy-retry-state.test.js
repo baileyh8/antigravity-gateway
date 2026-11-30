@@ -13,6 +13,11 @@ const reply = parts => new Response(JSON.stringify({ candidates: [{ content: { p
 const step = body => Number(body.requestId.split('/').at(-1));
 const counter = body => Number(body.request.labels.request_id.split('-').at(-1));
 
+function qualified429() {
+  return Response.json({ error: { code: 429, status: 'RESOURCE_EXHAUSTED',
+    details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'RATE_LIMIT_EXCEEDED' }] } }, { status: 429 });
+}
+
 function fixture(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-retry-tests-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -44,7 +49,7 @@ test('captured 429 tool-result retry preserves signed history and its error step
   messages.push({ role: 'assistant', parts: [{ type: 'tool_call', id: call.id, name: call.name, arguments: call.args }] },
     { role: 'user', parts: [{ type: 'tool_result', id: call.id, content: 'cedar' }] });
   let attempt = 0;
-  await provider(async () => ++attempt === 1 ? new Response('controlled capacity failure', { status: 429 })
+  await provider(async () => ++attempt === 1 ? qualified429()
     : reply([{ text: 'cedar', thoughtSignature: 'signed-answer' }]))
     .send({ messages }, model, { sessionId: 'conversation' });
   onlyRetryMetadataChanges(requests[1], requests[2]);
@@ -61,7 +66,8 @@ test('captured 429 tool-result retry preserves signed history and its error step
 test('successive captured HTTP failures each add one step but no duplicate message or request counter', async t => {
   const { requests, provider } = fixture(t);
   const statuses = [503, 429];
-  await provider(async () => statuses.length ? new Response('retry', { status: statuses.shift() }) : reply([{ text: 'OK' }]))
+  await provider(async () => statuses.length
+    ? (statuses.shift() === 429 ? qualified429() : new Response('retry', { status: 503 })) : reply([{ text: 'OK' }]))
     .send({ messages: [{ role: 'user', text: 'Hello.' }] }, model, { sessionId: 'conversation' });
   assert.deepEqual(requests.map(step), [1, 2, 3]);
   assert.deepEqual(requests.map(counter), [0, 0, 0]);
@@ -106,7 +112,7 @@ for (const status of [400, 429, 500, 502, 503, 504]) {
     await assert.rejects(provider(async () => new Response('controlled terminal error', { status }), { maxRetries: 0 })
       .send({ messages }, model, { sessionId: 'conversation' }), { status });
     const failures = requests.length;
-    assert.equal(failures, status === 400 ? 1 : 2);
+    assert.equal(failures, status === 400 || status === 429 ? 1 : 2);
     messages.push({ role: 'user', text: 'Recall the code.' });
     await provider(async () => reply([{ text: 'ash-6527' }])).send({ messages }, model, { sessionId: 'conversation' });
     const resumed = requests.at(-1);

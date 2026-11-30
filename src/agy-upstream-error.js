@@ -1,7 +1,24 @@
 'use strict';
 
 function upstreamError(body) {
-  try { return JSON.parse(String(body || '{}'))?.error; } catch { return null; }
+  try {
+    const parsed = JSON.parse(String(body || '{}'));
+    return parsed?.error || parsed?.response?.error;
+  } catch { return null; }
+}
+
+const ACCOUNT_RATE_LIMIT_REASONS = new Set(['QUOTA_EXHAUSTED', 'RATE_LIMIT_EXCEEDED', 'CONCURRENT_REQUESTS_EXCEEDED']);
+
+function hasAccountRateLimitEvidence(error) {
+  return Array.isArray(error?.details) && error.details.some(detail => {
+    if (detail?.['@type'] === 'type.googleapis.com/google.rpc.ErrorInfo') {
+      return ACCOUNT_RATE_LIMIT_REASONS.has(detail.reason);
+    }
+    return detail?.['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure'
+      && Array.isArray(detail.violations)
+      && detail.violations.some(violation => ['subject', 'description', 'quotaMetric', 'quotaId']
+        .some(field => typeof violation?.[field] === 'string' && violation[field].trim()));
+  });
 }
 
 function safeRetryAfter(raw) {
@@ -51,4 +68,4 @@ function selectGenerationFailure(last, capacity) {
 }
 
 module.exports = { upstreamError, safeRetryAfter, hasPrivateUpstreamDetails, publicUpstreamMessage,
-  isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure };
+  hasAccountRateLimitEvidence, isModelCapacityFailure, isUnspecifiedResourceExhaustion, selectGenerationFailure };

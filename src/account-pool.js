@@ -2,7 +2,7 @@
 
 const crypto = require('node:crypto');
 const { isConversionError } = require('./conversion-errors');
-const { isUnspecifiedResourceExhaustion, isModelCapacityFailure, publicUpstreamMessage } = require('./agy-upstream-error');
+const { isUnspecifiedResourceExhaustion, isModelCapacityFailure, hasAccountRateLimitEvidence, upstreamError, publicUpstreamMessage } = require('./agy-upstream-error');
 const { executionSlots, waitBudget } = require('./admission-control');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -878,6 +878,10 @@ class AccountPool {
         lastError = error;
         lastCooldown = undefined;
         if (!responseSeen) this.usageStore?.recordUpstream({ accountId: entry.account.id, model, success: false, count: true });
+        if (failureSource === 'model_request' && error.status === 429 && error.code === 'direct_upstream_error'
+          && !(error.accountRateLimit ?? hasAccountRateLimitEvidence(upstreamError(error.details)))) {
+          throw error;
+        }
         const category = errorCategory(error);
         if (category === 'capacity') {
           this.rememberCapacity(model, error);
