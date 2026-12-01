@@ -16,6 +16,7 @@ jobs:
   publish:
     if: github.repository == 'baileyh8/antigravity-gateway' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     environment: npm-agy-release
     permissions:
       contents: read
@@ -64,7 +65,23 @@ jobs:
             200) echo "Version already published. Checking its bytes." ;;
             *) echo "Registry lookup returned HTTP $status"; exit 1 ;;
           esac
-          curl --fail --silent --show-error --retry 6 --retry-all-errors "$metadata" -o version.json
+          # npm can accept a signed publish before registry metadata becomes public.
+          # Poll only the read endpoint, allowing for processing and cached 404s.
+          deadline=$((SECONDS + 900))
+          while true; do
+            status="$(curl --silent --show-error --connect-timeout 5 --max-time 15 \
+              -H 'Cache-Control: no-cache' -o version.json -w '%{http_code}' "$metadata?check=$SECONDS")" || status=000
+            case "$status" in
+              200) break ;;
+              000|404|429|5??) ;;
+              *) echo "Registry verification returned HTTP $status"; exit 1 ;;
+            esac
+            if ((SECONDS >= deadline)); then
+              echo "npm accepted the version. Check public visibility before attempting another publish."
+              exit 1
+            fi
+            sleep 10
+          done
           integrity="sha512-$(openssl dgst -sha512 -binary "$ARCHIVE" | openssl base64 -A)"
           jq -e --arg value "$integrity" '.dist.integrity == $value' version.json >/dev/null
           echo "Verified magpie-agy-embedded@$VERSION against the GitHub release."
