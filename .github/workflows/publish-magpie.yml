@@ -1,0 +1,70 @@
+name: Publish Magpie plugin to npm
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published gateway release tag
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: npm-magpie-agy-embedded
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'baileyh8/antigravity-gateway' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: npm-agy-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Verify the released tarball
+        id: asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-bailey\.[0-9]+$ ]]
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          [[ "$RELEASE_TAG" == "$latest" ]]
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets,isDraft,isPrerelease > release.json
+          jq -e '(.isDraft or .isPrerelease) | not' release.json >/dev/null
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/plugins/magpie/package.json?ref=$RELEASE_TAG" > manifest.json
+          version="$(jq -er 'select(.name == "magpie-agy-embedded") | .version' manifest.json)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          archive="magpie-agy-embedded-$version.tgz"
+          digest="$(jq -er --arg name "$archive" '.assets[] | select(.name == $name) | .digest' release.json)"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$archive" --pattern SHA256SUMS
+          echo "${digest#sha256:}  $archive" | sha256sum -c -
+          grep -Fx -- "${digest#sha256:}  $archive" SHA256SUMS
+          tar -xOzf "$archive" package/package.json | jq -e --arg v "$version" \
+            '.name == "magpie-agy-embedded" and .version == $v' >/dev/null
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - name: Publish with the workflow identity
+        env:
+          VERSION: ${{ steps.asset.outputs.version }}
+          ARCHIVE: ${{ steps.asset.outputs.archive }}
+        run: |
+          set -euo pipefail
+          metadata="https://registry.npmjs.org/magpie-agy-embedded/$VERSION"
+          status="$(curl --silent --show-error -o version.json -w '%{http_code}' "$metadata")"
+          case "$status" in
+            404) npx --yes npm@12.2.3 publish "./$ARCHIVE" --ignore-scripts --access public --provenance ;;
+            200) echo "Version already published. Checking its bytes." ;;
+            *) echo "Registry lookup returned HTTP $status"; exit 1 ;;
+          esac
+          curl --fail --silent --show-error --retry 6 --retry-all-errors "$metadata" -o version.json
+          integrity="sha512-$(openssl dgst -sha512 -binary "$ARCHIVE" | openssl base64 -A)"
+          jq -e --arg value "$integrity" '.dist.integrity == $value' version.json >/dev/null
+          echo "Verified magpie-agy-embedded@$VERSION against the GitHub release."
