@@ -8,7 +8,7 @@ const path = require('node:path');
 const { JsonSnapshot, object } = require('./json-snapshot');
 const { ipAllowed, resolveClientIp } = require('./client-ip');
 const keyContext = require('./key-context');
-const { GatewayError } = require('./protocol');
+const { GatewayError } = require('./gateway-error');
 
 const MAX_KEYS = 200;
 const SAVE_INTERVAL_MS = 30_000;

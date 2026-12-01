@@ -5,7 +5,7 @@ const { ToolContractError } = require('./antigravity-tool-contract');
 const { ToolReceiptError } = require('./agy-tool-results');
 const { ModelCapabilityError } = require('./antigravity-model-config');
 const { ImageModelError } = require('./image-model-config');
-const { GatewayError } = require('./protocol');
+const { GatewayError } = require('./gateway-error');
 const { ServerSearchContractError } = require('./server-search-contract');
 
 // These errors describe a request/response conversion, not an account fault.
