@@ -4,6 +4,8 @@ const { normalizeChatAsync, finalizeModelResultAsync, chatResponse } = require('
 const { chatCompletionEvents } = require('../../src/sse-emitters');
 const { clientError, cooldownSeconds } = require('../../src/client-error');
 const { quotaReserveResponse } = require('./admission-response');
+const { CAPTURED_IMAGE_MODEL } = require('../../src/image-model-config');
+const { GENERATE, EDIT, readImageRequest, imageResponse } = require('./image-route');
 
 // Only Magpie's selected chat request reaches the embedded executor. The input
 // URL is a host route, never a destination to forward with account credentials.
@@ -14,7 +16,15 @@ function createChatFetch(routing, getAuth, schemaPool) {
     let model = '';
     const options = { signal: request.signal, pool: schemaPool };
     try {
-      if (request.method !== 'POST' || new URL(request.url).pathname !== '/v1/chat/completions') {
+      const path = new URL(request.url).pathname;
+      if (request.method === 'POST' && (path === GENERATE || path === EDIT)) {
+        const image = await readImageRequest(request, path);
+        model = image.model;
+        return imageResponse(await routing.dispatch(getAuth, request.headers, image, model, {
+          signal: request.signal, startedAt, imagePath: path,
+        }));
+      }
+      if (request.method !== 'POST' || path !== '/v1/chat/completions') {
         return Response.json({ error: { code: 'unsupported_plugin_route' } }, { status: 404 });
       }
       let payload;
@@ -27,6 +37,9 @@ function createChatFetch(routing, getAuth, schemaPool) {
         return Response.json({ error: { code: 'invalid_chat_request' } }, { status: 400 });
       }
       model = payload.model;
+      if (model === CAPTURED_IMAGE_MODEL) {
+        return Response.json({ error: { code: 'image_only_model', message: '该模型使用图片生成接口。' } }, { status: 400 });
+      }
       const normalized = await normalizeChatAsync(payload, options);
       const result = await routing.dispatch(getAuth, request.headers, normalized, payload.model, { signal: request.signal, startedAt });
       const body = chatResponse(payload.model, await finalizeModelResultAsync(normalized, result, options));

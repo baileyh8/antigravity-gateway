@@ -7,11 +7,13 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 
-const { AccountStore, AccountPool, ProxyManager, createPoolDispatch, createMagpieProvider, SchemaWorkerPool, nativeCloudCodeFetch, resolveNativeBinary } =
+const { AccountStore, AccountPool, ProxyManager, createPoolDispatch, createMagpieProvider, buildDirectRequest, SchemaWorkerPool, nativeCloudCodeFetch, resolveNativeBinary } =
   createRequire(import.meta.url)('./core.cjs')
 const dir = os.homedir()
 const model = 'gemini-fixture'
 const models = [model, 'claude-fixture']
+const drawer = 'gemini-3.1-flash-image'
+const fixturePNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQ77gDAAJ9AZRCh53sAAAAAElFTkSuQmCC'
 const ids = ['A', 'B', 'C']
 const schemas = new SchemaWorkerPool({}, fileURLToPath(new URL('./schema-worker.cjs', import.meta.url)))
 const signature = Buffer.from(crypto.randomUUID()).toString('base64')
@@ -39,7 +41,19 @@ async function start() {
   }
   const pool = new AccountPool({ store, proxyManager: proxies, providerFactory: account => ({
     listModels: async () => models,
-    modelInfo: id => ({ maxTokens: 8192, maxOutputTokens: 128, supportsImages: id === model }),
+    modelCatalog: () => account.id === 'B' ? [...models, drawer] : models,
+    imageModelCatalog: () => account.id === 'B' ? [drawer] : [],
+    async generateImage(request, {signal}) {
+      if (account.id !== 'B' || request.model !== drawer) throw Error('wrong image grant')
+      if (request.prompt.endsWith('-edit') && (request.images.length !== 1 || request.images[0].data !== fixturePNG)) {
+        throw Error('reference bytes changed')
+      }
+      const response = await proxies.accountFetch(account.id, nativeCloudCodeFetch)(
+        'http://cloudcode-pa.googleapis.com/test/' + encodeURIComponent(request.prompt), {signal})
+      if (!response.ok || await response.text() !== account.id) throw Error('wrong image exit')
+      return {model:drawer, data:fixturePNG, mimeType:'image/png', usage:{input_tokens:10,output_tokens:2,total_tokens:12}}
+    },
+    modelInfo: id => ({ maxTokens: 8192, maxOutputTokens: 128, supportsImages: id === model, supportsVideo: id === model }),
     send: async (normalized, _model, {signal}) => {
       const parts = normalized.messages.flatMap(message => message.parts)
       const receipt = parts.find(part => part.type === 'tool_result')
@@ -62,6 +76,13 @@ async function start() {
         const media = parts.filter(p => p.type === 'media')
         if (media.length !== 1 || media[0].mediaType !== 'image/png' || !media[0].data) throw Error('expected one inline PNG')
         const digest = createHash('sha256').update(Buffer.from(media[0].data, 'base64')).digest('hex')
+        return {text: digest, toolCalls: [], usage}
+      }
+      if (tag.startsWith('video-')) {
+        const wire = buildDirectRequest(normalized, _model, 'fixture-project', 'fixture-video')
+        const media = wire.request.contents.flatMap(message => message.parts).filter(part => part.inlineData)
+        if (media.length !== 1 || media[0].inlineData.mimeType !== 'video/mp4') throw Error('expected one inline MP4')
+        const digest = createHash('sha256').update(Buffer.from(media[0].inlineData.data, 'base64')).digest('hex')
         return {text: digest, toolCalls: [], usage}
       }
       if (tag === 'signed-tool') {

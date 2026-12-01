@@ -5,6 +5,9 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { isIP } = require("node:net");
 const { handleAdminRequest, safeEqual } = require("../../src/admin-api");
+const { inputCapabilities } = require("./account-models");
+const { CAPTURED_IMAGE_MODEL } = require("../../src/image-model-config");
+const { grantedImage } = require("./image-route");
 
 // Read what the fixed-exit discovery cache already knows. A dashboard view must
 // not probe Google, and one account's larger limit must not represent the pool.
@@ -14,12 +17,13 @@ function modelInventory(runtime) {
     if (entry.account.enabled === false || !runtime.pool.isAccountHealthy(entry) ||
         !runtime.proxies.boundProxy(entry.account.id)) continue;
     for (const id of entry.supportedModels || []) {
+      if (id === CAPTURED_IMAGE_MODEL && !grantedImage(entry)) continue;
       const info = entry.provider.modelInfo?.(id) || {};
-      const item = models.get(id) || { id, images: true };
-      const images = typeof info.supportsImages === "boolean" ? info.supportsImages :
-        Object.entries(info.supportedMimeTypes || {}).some(([type, yes]) =>
-          yes === true && type.toLowerCase().startsWith("image/"));
-      item.images &&= images;
+      const kind = id === CAPTURED_IMAGE_MODEL ? "image" : "chat";
+      const item = models.get(id) || { id, kind, images: true, video: true };
+      const input = kind === "image" ? { image: true, video: false } : inputCapabilities(info);
+      item.images &&= input.image;
+      item.video &&= input.video;
       for (const [field, limit] of [["contextWindow", info.maxTokens], ["maxOutputTokens", info.maxOutputTokens]]) {
         if (Number.isFinite(limit) && limit > 0) item[field] = Math.min(item[field] || limit, limit);
       }
@@ -29,7 +33,7 @@ function modelInventory(runtime) {
   return Array.from(models.values(), item => {
     const overrides = runtime.modelSettings.get(item.id);
     return { ...item, ...overrides, enabled: overrides.enabled !== false,
-      overrides, inputTypes: item.images ? ["文本", "图片"] : ["文本"] };
+      overrides, inputTypes: ["文本", ...(item.images ? ["图片"] : []), ...(item.video ? ["视频"] : [])] };
   }).sort((a,b) => a.id.localeCompare(b.id));
 }
 

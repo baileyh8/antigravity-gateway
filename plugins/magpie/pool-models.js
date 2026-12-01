@@ -30,6 +30,7 @@ async function poolModels(pool, proxies, signal) {
       // The pool can rotate to any eligible account. Only publish capabilities
       // and limits that work across its grants for this model.
       result[id].capabilities.input.image &&= info.capabilities.input.image;
+      result[id].capabilities.input.video &&= info.capabilities.input.video;
       for (const key of ["context", "output"]) {
         const value = info.limit[key];
         if (value > 0) result[id].limit[key] = Math.min(result[id].limit[key] || value, value);

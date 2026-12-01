@@ -52,6 +52,7 @@ def package(home):
     modules = {'AccountStore': 'src/account-store', 'AccountPool': 'src/account-pool',
                'ProxyManager': 'src/proxy-manager', 'createPoolDispatch': 'plugins/magpie/pool-dispatch',
                'createMagpieProvider':'plugins/magpie/provider',
+               'buildDirectRequest':'src/direct-provider',
                'SchemaWorkerPool':'src/schema-contract',
                'nativeCloudCodeFetch': 'src/agy-native-transport', 'resolveNativeBinary': 'src/agy-native-transport'}
     entry = home / 'bundle.cjs'
@@ -76,13 +77,38 @@ def package(home):
 def exercise_image_input(get, gw, key):
     auth = {'Authorization':'Bearer '+key, 'X-Magpie-Session':'fixture-vision'}
     catalog = {m['id']:m for m in get(gw+'/v1/models', headers=auth)['data']}
-    assert catalog[MODEL]['modalities']['input'] == ['text','image']
+    assert set(catalog[MODEL]['modalities']['input']) == {'text','image','video'}
     assert catalog['agyembedded/claude-fixture']['modalities']['input'] == ['text']
     assert 'image' not in (catalog[MODEL]['modalities'].get('output') or [])
     png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQ77gDAAJ9AZRCh53sAAAAAElFTkSuQmCC'
     parts = [{'type':'text','text':'image-input'}, {'type':'image_url','image_url':{'url':'data:image/png;base64,'+png}}]
     response = get(gw+'/v1/chat/completions', {'model':MODEL, 'messages':[{'role':'user','content':parts}]}, auth)
     assert response['choices'][0]['message']['content'] == hashlib.sha256(base64.b64decode(png)).hexdigest()
+
+def exercise_video_input(get, gw, key, model=MODEL, label="fixture", with_chat_file=False):
+    # Two synthetic frames over two seconds, red then blue. The fake
+    # upstream hashes the video/mp4 bytes in the final Google request body.
+    video = (HERE/'two-frames.mp4').read_bytes()
+    digest = hashlib.sha256(video).hexdigest()
+    encoded = base64.b64encode(video).decode('ascii')
+    url = 'data:video/mp4;base64,' + encoded
+    headers = {'Authorization': 'Bearer ' + key, 'X-Magpie-Session': 'video-' + label}
+    chat_parts = [('url', {'type':'video_url','video_url':{'url':url}})]
+    if with_chat_file:
+        chat_parts.append(('file', {'type':'file', 'file':{'filename':'two-frames.mp4','file_data':url}}))
+    for kind, part in chat_parts:
+        parts = [{'type':'text', 'text':f'video-{label}-{kind}'}, part]
+        chat = get(gw+'/v1/chat/completions', {'model':model, 'messages':[{'role':'user','content':parts}]}, headers)
+        assert chat['choices'][0]['message']['content'] == digest, (label, kind)
+    parts = [{'type':'input_text','text':f'video-{label}-responses'},
+             {'type':'input_file','filename':'two-frames.mp4','file_data':url}]
+    response = get(gw+'/v1/responses', {'model':model, 'input':[{'role':'user','content':parts}]}, headers)
+    assert [p['text'] for item in response['output'] for p in item.get('content', []) if p['type']=='output_text'] == [digest]
+    parts = [{'type':'text','text':f'video-{label}-messages'},
+             {'type':'video','source':{'type':'base64','media_type':'video/mp4','data':encoded}}]
+    message = get(gw+'/v1/messages', {'model':model, 'max_tokens':128, 'messages':[{'role':'user','content':parts}]},
+                  {**headers, 'anthropic-version':'2023-06-01'})
+    assert [p['text'] for p in message['content'] if p['type']=='text'] == [digest]
 
 
 def exercise(get, gw, web, key, home, cli):
@@ -176,6 +202,7 @@ def exercise(get, gw, web, key, home, cli):
     assert sorted((w['pool'], w['name'], w['period'], round(w['used'])) for w in card['windows']) == [
         ('Claude/GPT', '7 days', 604800, 20), ('Gemini', '5 hours', 18000, 20), ('Gemini', '7 days', 604800, 20)]
     exercise_image_input(get, gw, key)
+    exercise_video_input(get, gw, key)
     receipts = events('exits')
     actual = Counter(r['id'] for r in receipts)
     assert len(receipts)==len({r['tag'] for r in receipts})
@@ -191,10 +218,11 @@ def exercise(get, gw, web, key, home, cli):
         'overflow':overflow['id'],'restrictedPoolKey':True,'quotaIdentityRejected':True,
         'reserveStatus':429,'groupFallback':fallback,'loopbackCalls':len(receipts),'actualAccounts':dict(actual),
         'nativeLedgerAccount':'AGY 账号池','nativeCalls':summary['calls'],'nativeOutput':summary['output'],
-        'quotaCardWindows':3,'signedToolReceipt':True,'imageInputRoundTrip':True,'googleRequests':0},ensure_ascii=False))
+        'quotaCardWindows':3,'signedToolReceipt':True,'imageInputRoundTrip':True,
+        'videoWireRoundTrip':['chat','responses','messages'],'googleRequests':0},ensure_ascii=False))
 
 
-def run(binary, home):
+def run(binary, home, check=exercise):
     pkg = package(home)
     gw_port, web_port = port(), port()
     while web_port == gw_port:
@@ -238,7 +266,7 @@ def run(binary, home):
             # A ready web listener can precede publication of the plugin catalog.
             wait(lambda: any(m['id'] == MODEL for m in get(gw+'/v1/models', headers={'Authorization':'Bearer '+key})['data']), seconds=40)
             cli(['group','add','agy-routing-test','models='+MODEL+',agyembedded/claude-fixture','routing=order'])
-            exercise(get,gw,web,key,home,cli)
+            check(get,gw,web,key,home,cli)
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid,signal.SIGTERM)

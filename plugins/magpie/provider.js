@@ -5,6 +5,8 @@ const { isPoolLogin, POOL_NAME } = require("./pool-identity");
 const { MAX_CONCURRENCY } = require("../../src/admission-control");
 const { accountUsage } = require("./account-usage");
 const { createChatFetch } = require("./chat-fetch");
+const { CAPTURED_IMAGE_MODEL } = require("../../src/image-model-config");
+const { grantedImage } = require("./image-route");
 
 // The runtime owns its data directory and grants. Magpie stores only a login
 // reference. The base URL names the in-process fetch route; it has no listener.
@@ -31,6 +33,20 @@ function createMagpieProvider(getRuntime, loginMethods) {
           runtime.proxies,
           signal,
         );
+        const drawer = [...runtime.pool.entries.values()].find(entry =>
+          entry.account.enabled !== false && runtime.pool.isAccountHealthy(entry) &&
+          runtime.proxies.boundProxy(entry.account.id) && grantedImage(entry));
+        // Google may list a drawable only in imageGenerationModelIds, outside
+        // its list of chat models. Its grant still belongs to this same account.
+        if (drawer) {
+          models[CAPTURED_IMAGE_MODEL] = {
+            name: drawer.provider.modelInfo?.(CAPTURED_IMAGE_MODEL)?.displayName || CAPTURED_IMAGE_MODEL,
+            limit: {},
+            capabilities: { input: { text: true, image: true }, output: { image: true, text: false } },
+          };
+        } else {
+          delete models[CAPTURED_IMAGE_MODEL];
+        }
         return Object.fromEntries(
           Object.entries(models)
             .filter(([id]) => !runtime.modelSettings?.isDisabled(id))
