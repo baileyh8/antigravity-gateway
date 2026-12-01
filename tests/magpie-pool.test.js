@@ -115,8 +115,25 @@ test('pool catalog unions granted models through bound exits and discards revoke
   f.proxy.bind('c',null);
   const provider=createMagpieProvider(async()=>({pool:f.pool,proxies:f.proxy}),[]);
   assert.deepEqual(await provider.provider.models(null,{auth:poolLogin()}),{
-    [model]:{name:model,limit:{context:650000,output:8192}}
+    [model]:{name:model,limit:{context:650000,output:8192},capabilities:{input:{text:true,image:false}}}
   });
   f.pool.entries.get('b').provider.listModels=async()=>{f.pool.updateAccount('a',{enabled:false});return []};
   assert.deepEqual(await provider.provider.models(null,{auth:poolLogin()}),{});
+});
+
+test('the public plugin hook declares image input only when every routable grant supports it', async t => {
+  const f = fixture(t);
+  const metadata = {
+    a: { supportsImages: true },
+    b: { supportedMimeTypes: { 'image/jpeg': true } },
+    c: { supportsImages: false, supportedMimeTypes: { 'image/png': true } }
+  };
+  for (const [id, entry] of f.pool.entries) entry.provider.modelInfo = () => metadata[id];
+  const provider = createMagpieProvider(async () => ({ pool: f.pool, proxies: f.proxy }), []);
+  const caps = async () => (await provider.provider.models(null, { auth: poolLogin() }))[model].capabilities;
+  assert.deepEqual(await caps(), { input: { text: true, image: false } });
+  f.proxy.bind('c', null);
+  assert.deepEqual(await caps(), { input: { text: true, image: true } });
+  metadata.a = {};
+  assert.deepEqual(await caps(), { input: { text: true, image: false } });
 });

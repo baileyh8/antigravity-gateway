@@ -285,8 +285,31 @@ class RequestLog {
     } finally { this.readerBusy = false; this.clearing = false; }
   }
 
+  activity(options) { return require('./request-activity').activity(this, options); }
+
+  async activityAsync(options) {
+    const now = this.now();
+    // Paging pins a snapshot time; small aggregate-only cache, no raw log retention.
+    const scope = JSON.stringify([options.days, options.account]);
+    const recent = this.activityCache?.get(scope);
+    const stillToday = recent && Math.floor((recent.until + 28800000)/86400000) === Math.floor((now + 28800000)/86400000);
+    const until = Math.min(options.until || (stillToday && now - recent.until < 5000 ? recent.until : now),now);
+    const cached = recent?.until === until ? recent : null;
+    const count = cached && (options.failuresOnly ? cached.failures : cached.totals).requests;
+    if (cached && (options.page-1)*options.size >= count) return { summary:cached, items:[] };
+    const data = await this.worker('activity', { ...options, until, pageOnly: !!cached });
+    const summary = cached || data.summary;
+    if (!cached) {
+      this.activityCache ||= new Map();
+      this.activityCache.delete(scope);
+      if (this.activityCache.size >= 4) this.activityCache.delete(this.activityCache.keys().next().value);
+      this.activityCache.set(scope,summary);
+    }
+    return { summary, items: data.items };
+  }
+
   queryAsync(options) { return this.worker('query', options); }
-  clearAsync(options) { return this.worker('clear', options); }
+  async clearAsync(options) { const result = await this.worker('clear', options); this.activityCache?.clear(); return result; }
 
   files() {
     try {

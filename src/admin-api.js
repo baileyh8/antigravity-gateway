@@ -447,6 +447,23 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
         return;
       }
     }
+    if (route === `${PREFIX}/logs/activity` && req.method === 'GET') {
+      if (!deps.requestLog?.activityAsync) throw Object.assign(new Error('请求日志未启用。'), { status: 503 });
+      const p = requestUrl.searchParams;
+      const days = Number(p.get('days') || 1);
+      if (![1,7,30].includes(days)) throw Object.assign(new Error('时间范围无效。'), { status: 400 });
+      const now = Date.now(), at = p.has('until') ? Number(p.get('until')) : null;
+      if (at != null && (!Number.isFinite(at) || at > now || at < now - 3600000)) throw Object.assign(new Error('日志快照已过期，请刷新。'), { status: 400 });
+      const data = await deps.requestLog.activityAsync({days, account: String(p.get('account') || '').slice(0,256),
+        failuresOnly:p.get('failed')==='1', page:queryNumber(p.get('page'),1,1,100000),
+        size:queryNumber(p.get('size') ?? 20,20,1,50), until:at});
+      const labels = new Map([...Object.entries(deps.accountLabels?.all() || {}), ...accountList(deps).map(row => [row.id, row.email])]);
+      const email = id => labels.get(id) || (String(id || '').includes('@') ? id : id ? '邮箱未登记' : '未分配账号');
+      sendJson(res, 200, {ok:true,data:{ ...data, summary:{...data.summary,
+        accounts:data.summary.accounts.map(a=>({...a,name:email(a.id)}))},
+        items:data.items.map(row=>({...row,accountLabel:email(row.account)})) }});
+      return;
+    }
     if (route === `${PREFIX}/logs/requests/export` && req.method === 'GET') {
       const params = requestUrl?.searchParams;
       await deps.requestLog.streamCsv(res, { accountLabels: {...deps.accountLabels?.all(), ...Object.fromEntries(accountList(deps).map(row => [row.id, row.email]))}, days: queryNumber(params?.get('days'), 7, 1, 31), key: params?.get('key') || '', model: params?.get('model') || '', status: params?.get('status') || '', ip: params?.get('ip') || '' });

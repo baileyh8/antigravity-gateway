@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.1-bailey.55 · Magpie 插件 0.3.0
+
+- 插件管理页接入实际账号、固定出口、实时模型参数、分时用量和请求日志。日志区分首个可见文本与整次耗时，无有效采样的历史请求显示空值。
+- 按模型及可调度账号的共同能力发布图片输入。原生额度使用独立的模型组和周期字段，宿主可按 5 小时、7 天顺序显示。
+- The embedded console reads live management data. Chat catalogs declare image input when supported across eligible grants. Quota groups and periods are published separately. Host update preferences remain under Magpie's control.
+
 ## 1.7.1-bailey.54 — 2026-12-01
 
 - Magpie 插件升级至 0.2.0：通过标准 Provider 接口使用官方宿主，移除选号票据与宿主补丁依赖，保留官方自动更新。

@@ -4,16 +4,22 @@ AGY 的第二种安装方式。插件在 Magpie 的 Bun 宿主中直接运行 AG
 
 本项目基于 **[LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway)** 的分支方向发展。感谢 LeeFeee 的原始实现和持续维护；原作者的 MIT 版权与许可随包保留。
 
+## 管理界面与图片输入
+
+在 Magpie 左侧打开 AGY，六个页面读取插件内的账号、绑定、模型、计量和日志。账号开关、额度、固定出口在同一张卡上；用量可按模型和执行账号查看。原生用量页仍由 Magpie 渲染，插件提供原生周期名称。旧窗口改名后，按名称匹配的历史趋势可能从新采样点开始。
+
+模型目录按账号池共同支持的能力声明图片输入。图像生成由宿主独立的生图目录管理。插件安装与升级不修改宿主更新设置。
+
 ## 安装
 
-插件 `magpie-agy-embedded 0.2.0` 使用 Magpie 的标准 Provider 接口，已在官方 Magpie `0.1.5231` 验收。无需选号补丁、配套宿主或自定义更新器，保留 Magpie 官方自动更新流程。此次验收涵盖 macOS arm64 和 Linux x64 的官方 CLI/Web 宿主，其他平台尚未实测。
+插件 `magpie-agy-embedded 0.3.0` 使用 Magpie 的标准 Provider 接口。安装插件无需选号补丁或独立更新器，沿用宿主已有的更新设置。原生用量页的紧凑展示另见[可选宿主界面补丁](../../docs/magpie-native-quota/README.md)。
 
-- 下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.2.0.tgz`，核对同页 `SHA256SUMS`。
+- 下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.3.0.tgz`，核对同页 `SHA256SUMS`。
 - 安装 Bun 1.3+，本次验收使用 1.3.13；原生传输资源及生产依赖随插件分发。
 - 新账号 Google OAuth 授权需安装官方 `agy`，插件从其安装文件发现登录配置；也可用插件选项 `agyPath` 指定安装路径。生成请求由插件自身发送。
 
 ```sh
-tar -xzf magpie-agy-embedded-0.2.0.tgz
+tar -xzf magpie-agy-embedded-0.3.0.tgz
 magpie plugin add "$PWD/package"
 magpie plugin options "$PWD/package" '{"port":19879}'
 magpie web --gateway
@@ -29,7 +35,7 @@ magpie plugin login agyembedded 3
 
 ## 添加账号和固定出口
 
-1. 打开 Magpie 侧栏 **AGY → 出口**，创建 HTTP/HTTPS 出口，记下 ID。
+1. 打开 Magpie 侧栏 **AGY → 出口 → 添加代理**。配置 HTTP/HTTPS 入口后可查看绑定账号。需要核对公网 IP 时，点「管理 → 检测公网 IP」，该检查经此代理向 ipify 查询。
 2. 在供应商 **AGY** 中选择 **Google 账号授权**，输入出口 ID，完成浏览器授权并提交回调地址或授权码。插件保存真实账号与绑定，Magpie 保存该账号的额度展示引用。
 3. 已有账号可在 **AGY → 账号额度** 导入本地 JSON 并指定出口，再在供应商页选择 **关联已导入的 AGY 账号**，输入账号详情中的 ID。
 4. 真实账号的 Magpie 引用只显示额度，不提供模型、不接收生成请求。启停、调度权重和实际账号状态统一在 AGY 页面维护。
@@ -53,7 +59,7 @@ Magpie 先验证调用方对池入口和模型的授权。客户端会话标识�
 
 ## 从 0.1.0 升级与回滚
 
-先备份插件数据目录和 Magpie 配置，保留原插件安装包。用 0.2.0 替换插件安装路径并重新加载，再用官方 Magpie 启动。已有真实账号引用自动变为额度身份，Google 凭据和出口无需迁移；需额外启用池入口并刷新模型。
+先备份插件数据目录和 Magpie 配置，保留原插件安装包。用 0.3.0 替换插件安装路径并重新加载，再用官方 Magpie 启动。已有真实账号引用自动变为额度身份，Google 凭据和出口无需迁移；需额外启用池入口并刷新模型。
 
 原来只授权单账号的调用方 Key 不会被静默改成全池权限，需要由管理员重新授权 **AGY 账号池**。老的账号点名请求会被拒绝。历史原生用量记录仍保留原账号，新调用记到池入口，插件账本继续记录实际账号。
 
@@ -72,7 +78,7 @@ node scripts/build-magpie-plugin.js /absolute/path/to/new-staging-directory
 
 ## English
 
-AGY 0.2.0 is an embedded Magpie provider: Google grants, fixed exits, discovery, quota-aware admission and generation run inside its Bun host. No separately deployed AGY gateway is required. It uses standard provider APIs, tested with official Magpie 0.1.5231, without host patches or a custom updater. Keep Magpie's normal automatic updates. Bun 1.3+ is required; native helpers and production dependencies ship with the plugin. New OAuth sign-ins discover login metadata from an installed official `agy` binary or the `agyPath` option.
+AGY 0.3.0 is an embedded Magpie provider: Google grants, fixed exits, discovery, quota-aware admission and generation run inside its Bun host. No separately deployed AGY gateway is required. It uses standard provider APIs, without a required host patch or a custom updater. Keep Magpie's normal automatic updates. Bun 1.3+ is required; native helpers and production dependencies ship with the plugin. New OAuth sign-ins discover login metadata from an installed official `agy` binary or the `agyPath` option.
 
 Extract the release package and run `magpie plugin add "$PWD/package"`. Set options with `magpie plugin options`, start Magpie, and choose **启用 AGY 账号池（调用入口）** under AGY sign-in (`magpie plugin login agyembedded 3`). Create a fixed proxy in the AGY page, then sign in through Google OAuth or import and link an existing account. Refresh models after adding accounts. The pool is the only generation identity; individual account references show native quota windows but publish no models and cannot generate.
 

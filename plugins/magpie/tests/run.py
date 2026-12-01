@@ -1,8 +1,10 @@
 """Run the account routing acceptance test on macOS with an isolated Magpie build."""
 import argparse
+import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import http.cookiejar
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -69,6 +71,18 @@ def package(home):
     shutil.copyfile(HERE/'routing-provider.mjs', pkg/'index.mjs')
     save(pkg/'package.json', {'name':'local-agy-routing-test','version':'0.0.0','type':'module','main':'./index.mjs'})
     return pkg
+
+
+def exercise_image_input(get, gw, key):
+    auth = {'Authorization':'Bearer '+key, 'X-Magpie-Session':'fixture-vision'}
+    catalog = {m['id']:m for m in get(gw+'/v1/models', headers=auth)['data']}
+    assert catalog[MODEL]['modalities']['input'] == ['text','image']
+    assert catalog['agyembedded/claude-fixture']['modalities']['input'] == ['text']
+    assert 'image' not in (catalog[MODEL]['modalities'].get('output') or [])
+    png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQ77gDAAJ9AZRCh53sAAAAAElFTkSuQmCC'
+    parts = [{'type':'text','text':'image-input'}, {'type':'image_url','image_url':{'url':'data:image/png;base64,'+png}}]
+    response = get(gw+'/v1/chat/completions', {'model':MODEL, 'messages':[{'role':'user','content':parts}]}, auth)
+    assert response['choices'][0]['message']['content'] == hashlib.sha256(base64.b64decode(png)).hexdigest()
 
 
 def exercise(get, gw, web, key, home, cli):
@@ -159,8 +173,9 @@ def exercise(get, gw, web, key, home, cli):
     assert any(c.get('usage',{}).get('prompt_tokens_details',{}).get('cached_tokens')==4 for c in chunks if c.get('usage'))
     cards = get(web+'/api/usage/quotas/refresh?provider=agyembedded&user=b%40example.invalid', {})
     card = next(c for c in cards if c.get('user') == 'b@example.invalid')
-    assert sorted((w['name'],w['period'],round(w['used'])) for w in card['windows']) == [
-        ('Claude/GPT · 7d',604800,20),('Gemini · 5h',18000,20),('Gemini · 7d',604800,20)]
+    assert sorted((w['pool'], w['name'], w['period'], round(w['used'])) for w in card['windows']) == [
+        ('Claude/GPT', '7 days', 604800, 20), ('Gemini', '5 hours', 18000, 20), ('Gemini', '7 days', 604800, 20)]
+    exercise_image_input(get, gw, key)
     receipts = events('exits')
     actual = Counter(r['id'] for r in receipts)
     assert len(receipts)==len({r['tag'] for r in receipts})
@@ -176,7 +191,7 @@ def exercise(get, gw, web, key, home, cli):
         'overflow':overflow['id'],'restrictedPoolKey':True,'quotaIdentityRejected':True,
         'reserveStatus':429,'groupFallback':fallback,'loopbackCalls':len(receipts),'actualAccounts':dict(actual),
         'nativeLedgerAccount':'AGY 账号池','nativeCalls':summary['calls'],'nativeOutput':summary['output'],
-        'quotaCardWindows':3,'signedToolReceipt':True,'googleRequests':0},ensure_ascii=False))
+        'quotaCardWindows':3,'signedToolReceipt':True,'imageInputRoundTrip':True,'googleRequests':0},ensure_ascii=False))
 
 
 def run(binary, home):
@@ -220,6 +235,8 @@ def run(binary, home):
         try:
             wait(lambda: get(web+'/?k='+web_key,raw=True))
             get(web+'/api/providers')
+            # A ready web listener can precede publication of the plugin catalog.
+            wait(lambda: any(m['id'] == MODEL for m in get(gw+'/v1/models', headers={'Authorization':'Bearer '+key})['data']), seconds=40)
             cli(['group','add','agy-routing-test','models='+MODEL+',agyembedded/claude-fixture','routing=order'])
             exercise(get,gw,web,key,home,cli)
         finally:

@@ -4,8 +4,8 @@ const { quotaGroup, quotaWindow } = require('../../src/account-scheduling');
 const { quotaGroupKind } = require('../../src/quota-groups');
 
 const periods = {
-  '5h': { label: '5h', seconds: 18_000 },
-  weekly: { label: '7d', seconds: 604_800 }
+  '5h': { label: '5 hours', seconds: 18_000 },
+  weekly: { label: '7 days', seconds: 604_800 }
 };
 
 // Magpie polls this hook. It may read cached allowances, including for paused
@@ -23,14 +23,15 @@ async function accountUsage(pool, getAuth) {
   for (const group of snapshot.groups || []) {
     const kind = quotaGroupKind(group);
     if (kind !== 'gemini' && kind !== 'claude-gpt') continue;
-    const name = kind === 'gemini' ? 'Gemini' : 'Claude/GPT';
+    const poolName = kind === 'gemini' ? 'Gemini' : 'Claude/GPT';
     const models = Array.from(entry.supportedModels || []).filter(model => quotaGroup(snapshot, model) === group);
     for (const bucket of group.buckets || []) {
       const period = periods[quotaWindow(bucket)];
       const remaining = bucket.remainingFraction;
       if (!period || !Number.isFinite(remaining) || remaining < 0 || remaining > 1) continue;
       windows.push({
-        name: name + ' · ' + period.label, pool: name, span: period.seconds,
+        // Magpie sorts and translates the period, then prepends the pool itself.
+        name: period.label, pool: poolName, span: period.seconds,
         used: (1 - remaining) * 100,
         ...(Number.isFinite(Date.parse(bucket.resetTime)) ? { resetsAt: bucket.resetTime } : {}),
         // Without an explicit model list Magpie treats the limit as account-wide.

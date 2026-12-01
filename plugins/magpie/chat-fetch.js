@@ -9,6 +9,7 @@ const { quotaReserveResponse } = require('./admission-response');
 // URL is a host route, never a destination to forward with account credentials.
 function createChatFetch(routing, getAuth, schemaPool) {
   return async (input, init) => {
+    const startedAt = Date.now();
     const request = new Request(input, init);
     let model = '';
     const options = { signal: request.signal, pool: schemaPool };
@@ -27,7 +28,7 @@ function createChatFetch(routing, getAuth, schemaPool) {
       }
       model = payload.model;
       const normalized = await normalizeChatAsync(payload, options);
-      const result = await routing.dispatch(getAuth, request.headers, normalized, payload.model, { signal: request.signal });
+      const result = await routing.dispatch(getAuth, request.headers, normalized, payload.model, { signal: request.signal, startedAt });
       const body = chatResponse(payload.model, await finalizeModelResultAsync(normalized, result, options));
       if (!normalized.stream) return Response.json(body);
       const events = chatCompletionEvents(body, { includeUsage: true });

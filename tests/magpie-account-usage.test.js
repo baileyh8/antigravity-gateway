@@ -27,8 +27,8 @@ test('cached windows belong to the selected login and the exact granted models i
   const usage = await read();
   assert.equal(usage.user, 'quota@example.invalid');
   assert.equal(usage.plan, 'Example');
-  assert.deepEqual(usage.windows.map(w => [w.name, w.used, w.span]), [
-    ['Gemini · 5h', 100, 18000], ['Gemini · 7d', 0, 604800], ['Claude/GPT · 7d', 50, 604800]
+  assert.deepEqual(usage.windows.map(w => [w.pool, w.name, w.used, w.span]), [
+    ['Gemini', '5 hours', 100, 18000], ['Gemini', '7 days', 0, 604800], ['Claude/GPT', '7 days', 50, 604800]
   ]);
   assert.deepEqual(usage.windows[0].models, ['gemini-fixture','gemini-4-argon-high']);
   assert.deepEqual(usage.windows[2].models, ['claude-fixture']);
