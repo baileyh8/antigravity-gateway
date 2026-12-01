@@ -1,22 +1,21 @@
 'use strict';
 
-const crypto = require('node:crypto');
+const { JsonSnapshot } = require('./json-snapshot');
+const { UsageHistory, validUsage, counterNames, emptyCounters } = require('./usage-history');
 const fs = require('node:fs');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 
 const SAVE_INTERVAL_MS = 5 * 60_000;
 const SUMMARY_INTERVAL_MS = 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
 
 function zeroCounters() {
-  return {
-    clientRequests: 0, upstreamCalls: 0, successfulUpstreamCalls: 0, failedUpstreamCalls: 0,
-    inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cachedTokens: 0, totalTokens: 0
-  };
+  return { ...emptyCounters };
 }
 
 function add(target, source) {
-  for (const key of Object.keys(zeroCounters())) target[key] = (Number(target[key]) || 0) + (Number(source[key]) || 0);
+  for (const key of counterNames) target[key] = (Number(target[key]) || 0) + (Number(source[key]) || 0);
   return target;
 }
 
@@ -53,10 +52,13 @@ class UsageStore {
     this.now = now;
     this.directory = path.join(configDir, 'usage');
     this.file = path.join(this.directory, 'usage-state.json');
+    this.snapshot = new JsonSnapshot(this.file, fsImpl);
+    this.history = new UsageHistory(this.directory, fsImpl);
     this.state = this.load();
     this.dirty = false;
     this.timer = null;
     this.onSaveError = onSaveError;
+    this.lastSaveDurationMs = null;
     this.saveFailures = 0;
     this.nextSaveAt = 0;
     this.lastSaveError = null;
@@ -64,8 +66,10 @@ class UsageStore {
   }
 
   load() {
-    try { return normalizedState(JSON.parse(this.fs.readFileSync(this.file, 'utf8'))); }
-    catch { return normalizedState(); }
+    const stored = this.snapshot.read(validUsage, null);
+    if (!stored) return normalizedState();
+    this.history.load(stored);
+    return normalizedState(stored);
   }
 
   start() {
@@ -103,6 +107,7 @@ class UsageStore {
     if (!values.totalTokens) values.totalTokens = values.inputTokens + values.outputTokens + values.thinkingTokens;
     add(this.state.lifetime, values);
     const hour = hourKey(this.now());
+    this.history.mark(hour);
     add((this.state.hourly[hour] ||= zeroCounters()), values);
     if (model) add((this.state.byModel[model] ||= zeroCounters()), values);
     if (accountId) add((this.state.byAccount[accountId] ||= zeroCounters()), values);
@@ -127,6 +132,7 @@ class UsageStore {
 
   recordRequestMetrics(entry) {
     const hour = hourKey(this.now());
+    this.history.mark(hour);
     for (const [collection, id] of [[this.state.hourlyByModel, entry.model], [this.state.hourlyByAccount, entry.account]]) {
       if (!id) continue;
       const groups = (collection[hour] ||= {});
@@ -139,6 +145,7 @@ class UsageStore {
 
   bucket() {
     const key = hourKey(this.now());
+    this.history.mark(key);
     return (this.state.hourly[key] ||= zeroCounters());
   }
 
@@ -172,7 +179,12 @@ class UsageStore {
   prune() {
     const cutoff = this.now() - 31 * 24 * HOUR_MS;
     for (const collection of [this.state.hourly, this.state.hourlyByAccount, this.state.hourlyByModel, this.state.hourlyByAccountModel]) {
-      for (const key of Object.keys(collection)) if (Date.parse(key) < cutoff) delete collection[key];
+      for (const key of Object.keys(collection)) {
+        if (Date.parse(key) >= cutoff) continue;
+        delete collection[key];
+        this.history.mark(key);
+        this.dirty = true;
+      }
     }
   }
 
@@ -197,15 +209,16 @@ class UsageStore {
   }
 
   save() {
-    this.fs.mkdirSync(this.directory, { recursive: true });
-    this.state.savedAt = new Date(this.now()).toISOString();
-    const temporary = `${this.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    try {
-      this.fs.writeFileSync(temporary, `${JSON.stringify(this.state, null, 2)}\n`);
-      this.fs.renameSync(temporary, this.file);
-    } finally {
-      try { this.fs.rmSync(temporary, { force: true }); } catch { /* retain original write error */ }
-    }
+    const started = performance.now();
+    this.snapshot.assertCurrent();
+    const next = this.history.prepare(this.state);
+    const { lifetime, byModel, byAccount, byAccountModel, dashboard } = this.state;
+    const savedAt = new Date(this.now()).toISOString();
+    this.snapshot.write({ version: 3, lifetime, byModel, byAccount, byAccountModel, dashboard, days: next.days, savedAt });
+    this.state.savedAt = savedAt;
+    this.history.committed(next);
+    this.lastSaveDurationMs = performance.now() - started;
+    this.lastSaveError = null;
     this.dirty = false;
   }
 
@@ -218,6 +231,11 @@ class UsageStore {
       lifetimeUpdatedAt: this.state.dashboard.lifetimeUpdatedAt,
       hourlyUpdatedAt: this.state.dashboard.hourlyUpdatedAt,
       savedAt: this.state.savedAt,
+      persistence: {
+        lastSavedAt: this.state.savedAt || null,
+        lastSaveDurationMs: this.lastSaveDurationMs,
+        lastError: this.lastSaveError && { ...this.lastSaveError }
+      },
       byModel: live ? this.state.byModel : undefined,
       byAccount: live ? this.state.byAccount : undefined,
       ...(detailed ? {

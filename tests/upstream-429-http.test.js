@@ -14,7 +14,7 @@ const secondsHint = '75';
 const dateHint = 'Sun, 01 Jan 2040 00:00:00 GMT';
 const models = Object.fromEntries(
   ['retry', 'sparse', 'invalid', 'wrong-date', 'embedded', 'code8-chat', 'code8-responses',
-    'race', 'rotate', 'structure', 'ambiguous-chat', 'ambiguous-responses', 'capacity', 'capacity-chat', 'generic', 'generic-chat'].map(name => [name, 'gemini-fixture-' + name])
+    'race', 'rotate', 'structure', 'ambiguous-chat', 'ambiguous-responses', 'capacity', 'capacity-chat', 'capacity-messages', 'generic', 'generic-chat'].map(name => [name, 'gemini-fixture-' + name])
 );
 const evidence = (reason, hint, { httpStatus = 429, rpcCode = 429, rpcStatus = 'RESOURCE_EXHAUSTED' } = {}) => ({
   upstream_http_status: httpStatus,
@@ -139,7 +139,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
       return send(res, 429, rpc(429, 'RESOURCE_EXHAUSTED', count === 1 ? 'RATE_LIMIT_EXCEEDED' : 'QUOTA_EXHAUSTED'),
         count === 1 ? secondsHint : '90');
     }
-    if (model === models.capacity || model === models['capacity-chat']) {
+    if ([models.capacity, models['capacity-chat'], models['capacity-messages']].includes(model)) {
       return send(res, 503, rpc(503, 'UNAVAILABLE', 'MODEL_CAPACITY_EXHAUSTED'), '2');
     }
     if (model === models.generic || model === models['generic-chat']) return send(res, 503, rpc(503, 'UNAVAILABLE'));
@@ -184,10 +184,11 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
 
   const responseBody = (model, input = 'fixture request') => ({ model, input, stream: true });
   const chatBody = model => ({ model, messages: [{ role: 'user', content: 'fixture request' }], stream: true });
-  async function post(body, { route = 'responses', key = owner, retryId, session = 'fixture-session', label = 'local-fixture' } = {}) {
+  async function post(body, { route = 'responses', key = owner, retryId, earlyStream = false, session = 'fixture-session', label = 'local-fixture' } = {}) {
     const response = await fetch(`${target}/v1/${route}`, {
       method: 'POST', body: JSON.stringify(body),
       headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key, 'x-session-id': session, 'x-client-id': label,
+        ...(earlyStream ? { 'x-agy-defer-stream-start': '0' } : {}),
         ...(retryId ? { 'x-agy-retry-id': retryId } : {}) }
     });
     const text = await response.text();
@@ -223,7 +224,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
   await t.test('Chat keeps its SSE error frame and distinct first and last upstream evidence', async () => {
     const body = chatBody(models.retry);
     const route = 'chat/completions';
-    const reply = await post(body, { route });
+    const reply = await post(body, { route, earlyStream: true });
     assert.equal(reply.response.status, 200);
     assert.equal(reply.response.headers.get('retry-after'), null);
     assert.equal(reply.events.at(-1).type, 'error');
@@ -284,7 +285,7 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
       const hdr = route === 'responses' ? '75' : undefined;
       const fields = route === 'responses' ? evidence(undefined, hdr) : evidence(undefined, hdr, { rpcCode: null, rpcStatus: null });
       const reply = await post(body, { route });
-      assert.equal(reply.response.status, route === 'responses' ? 429 : 200);
+      assert.equal(reply.response.status, 429);
       assert.equal(reply.error.status, 429);
       assert.equal(reply.response.headers.get('retry-after'), hdr ?? null);
       assert.deepEqual(safeFields(reply.error), { error_source: 'upstream', ...fields, first_upstream_429: fields });
@@ -583,10 +584,13 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.ok(!('error_source' in capacity.error));
     assert.equal(calls.filter(call => call.model === models.capacity).length, 1);
     const route = 'chat/completions';
+    const messageCapacity = await post({ ...chatBody(models['capacity-messages']), max_tokens: 32 }, { route: 'messages' });
+    assert.equal(messageCapacity.response.status, 503);
+    assert.equal(messageCapacity.response.headers.get('retry-after'), '2');
     const chatCapacity = await post(chatBody(models['capacity-chat']), { route });
-    assert.equal(chatCapacity.response.status, 200);
-    assert.equal(chatCapacity.response.headers.get('retry-after'), null);
-    assert.equal(chatCapacity.events.at(-1).type, 'error');
+    assert.equal(chatCapacity.response.status, 503);
+    assert.equal(chatCapacity.response.headers.get('retry-after'), '2');
+    assert.equal(chatCapacity.events.length, 0);
     assert.equal(chatCapacity.error.code, 'model_capacity_exhausted');
     assert.equal(chatCapacity.error.upstream_reason, 'MODEL_CAPACITY_EXHAUSTED');
     assert.equal(chatCapacity.error.resets_in_seconds, 2);
@@ -602,9 +606,9 @@ test('direct 429 carries scoped evidence across the real HTTP, pool and generati
     assert.deepEqual(allCalls.slice(start), []);
     assert.equal(calls.filter(call => call.model === models.generic).length, 2);
     const chatGeneric = await post(chatBody(models['generic-chat']), { route });
-    assert.equal(chatGeneric.response.status, 200);
+    assert.equal(chatGeneric.response.status, 503);
     assert.equal(chatGeneric.response.headers.get('retry-after'), null);
-    assert.equal(chatGeneric.events.at(-1).type, 'error');
+    assert.equal(chatGeneric.events.length, 0);
     assert.equal(chatGeneric.error.code, 'direct_upstream_error');
     assert.equal(chatGeneric.error.resets_in_seconds, undefined);
     assert.equal(calls.filter(call => call.model === models['generic-chat']).length, 2);

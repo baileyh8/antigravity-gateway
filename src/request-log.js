@@ -346,18 +346,27 @@ class RequestLog {
   query({ days = 7, key = '', model = '', status = '', ip = '', page = 1, size = 20, bulk = false } = {}) {
     const limit = Math.max(1, Math.min(bulk ? 20000 : 200, Number(size) || 20));
     const currentPage = Math.max(1, Number(page) || 1);
-    const cutoff = dayKey(this.now() - Math.max(1, Math.min(90, Number(days) || 7)) * 86400_000);
+    const now = this.now();
+    const startDate = new Date(now);
+    startDate.setHours(0, 0, 0, 0);
+    startDate.setDate(startDate.getDate() + 1 - Math.max(1, Math.min(90, Number(days) || 7)));
+    const cutoff = dayKey(startDate);
+    const cutoffTime = startDate.getTime();
+    let bytesTruncated = false;
     const rows = [];
     let total = 0;
     let scanned = 0;
     const files = this.files().filter((name) => name.slice(0, 10) >= cutoff).reverse();
     for (const name of files) {
-      for (const line of reverseLines(path.join(this.directory, name))) {
+      const file = path.join(this.directory, name);
+      bytesTruncated ||= fs.statSync(file).size > 32 * 1024 * 1024;
+      for (const line of reverseLines(file)) {
         if (!line) continue;
         scanned += 1;
         if (scanned > 20_000) break;
         let row;
         try { row = JSON.parse(line); } catch { continue; }
+        if (!(row.ts >= cutoffTime && row.ts <= now)) continue;
         if (key && row.key !== key && row.keyName !== key) continue;
         if (model && !String(row.model || '').toLowerCase().includes(String(model).toLowerCase())) continue;
         if (status) {
@@ -374,7 +383,8 @@ class RequestLog {
     }
     rows.sort((left, right) => Number(right.ts) - Number(left.ts));
     const start = (currentPage - 1) * limit;
-    return { items: rows.slice(start, start + limit), total, page: currentPage, size: limit, hasMore: start + limit < total, truncated: scanned > 20000 };
+    return { from: startDate.toISOString(), to: new Date(now).toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      items: rows.slice(start, start + limit), total, page: currentPage, size: limit, hasMore: start + limit < total, truncated: bytesTruncated || scanned > 20000 };
   }
 
   exportCsv({ file, accountLabels = {}, ...options }) {

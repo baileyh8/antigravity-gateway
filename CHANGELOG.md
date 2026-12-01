@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased · 网关、管理后台与 Magpie 插件
+
+- 多密钥启动、远程附件、账号出口和状态文件补齐失败保护。辅助快模型与生图按最终模型校验和记账。
+- 三种直连流式协议在上游接受前传回 HTTP 错误。管理后台按自然日查询日志，重检区分成功、跳过与失败。
+- 用量持久化按日保存历史，保留旧账本导入和降级导出。管理前端更新 Next.js 和 PostCSS，插件发行包包含 Go 许可和完整的六平台清单校验。
+- Hardened startup, media handling, account edits and storage recovery across both installations. Direct streaming preserves early upstream errors. The manager reports recheck outcomes and calendar-day totals. Native package checks cover licenses, digests and installation.
+
 ## v1.7.1-bailey.56 · Magpie 插件 0.4.0
 
 - 在 Magpie 生图目录发布获准的 AGY 图像模型，按模型开关、账号授权及固定出口派发生成请求。

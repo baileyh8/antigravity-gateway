@@ -31,11 +31,14 @@ const {
   featuredModels,
   preferredFastModel: selectPreferredFastModel
 } = require('./src/client-catalogs');
+const { DEFAULT_IMAGE_MODEL, imageModelName } = require('./src/image-model-config');
+const { estimateAnthropicInputTokens } = require('./src/token-estimate');
 const { parseMultipart } = require('./src/multipart');
 const { isConversionError } = require('./src/conversion-errors');
 const { withAsyncSchemaBoundary } = require('./src/schema-contract');
 const { pipeline } = require('node:stream/promises');
 const { ByteBudget } = require('./src/resource-budget');
+const { MediaAdmission, hasMedia } = require('./src/media-admission');
 const { AdmissionError, Semaphore, executionSlots, MAX_CONCURRENCY, MAX_QUEUE } = require('./src/admission-control');
 const { gracefulShutdown } = require('./src/graceful-shutdown');
 const { ProxyManager } = require('./src/proxy-manager');
@@ -109,7 +112,7 @@ function parseArgs(argv) {
     else if (arg === '--models') result.models = true;
     else if (arg === '--diagnose-request') result.diagnoseRequest = argv[++index] || '';
     else if (arg === '--protocol') result.protocol = argv[++index] || '';
-    else if (arg === 'stats') result.stats = true;
+    else if (arg === 'stats' || arg === '--stats') result.stats = true;
     else if (arg === 'service') {
       result.serviceRequested = true;
       result.serviceAction = argv[++index] || '';
@@ -161,6 +164,50 @@ function readKeyPepper() {
 }
 // 先取得目录守护，再初始化可能清理或落盘状态的账号池。
 function initializeGateway(directoryGuard = null) {
+if (require.main === module) {
+  if (CLI_ARGS.help) { printHelp(); return; }
+  if (CLI_ARGS.version) { console.log(GATEWAY_VERSION); return; }
+  if (CLI_ARGS.codexCatalogPath || CLI_ARGS.claudeConfigPath) {
+    const catalogs = createCatalogHelpers({ configDir: CONFIG_DIR });
+    console.log(CLI_ARGS.codexCatalogPath ? catalogs.codexCatalogPath() : catalogs.claudeConfigPath());
+    return;
+  }
+  if (CLI_ARGS.diagnoseRequest) {
+    try {
+      const { diagnoseRequestFile } = require('./src/client-compat-diagnose');
+      const report = diagnoseRequestFile(CLI_ARGS.diagnoseRequest, {
+        protocol: CLI_ARGS.protocol || '',
+        model: CLI_ARGS.model || ''
+      });
+      console.log(JSON.stringify(report, null, 2));
+    } catch (error) {
+      console.error(`[Antigravity Gateway Error] 请求诊断失败：${error.message}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (CLI_ARGS.stats) {
+    const store = new AccountStore({ configDir: CONFIG_DIR, readOnly: true });
+    const pool = new AccountPool({ store, proxyManager: new ProxyManager({ configDir: CONFIG_DIR }), providerFactory: () => ({}) });
+    const quota = new QuotaManager({ configDir: CONFIG_DIR, accountPool: pool });
+    console.log(renderUsageSummary(new UsageStore({ configDir: CONFIG_DIR }), pool, quota));
+    return;
+  }
+  if (CLI_ARGS.serviceRequested) {
+    void manageService(CLI_ARGS.serviceAction, {
+      configDir: CONFIG_DIR,
+      gatewayFile: __filename
+    }).then((message) => console.log(message)).catch((error) => {
+      const details = error.details ? `\n${error.details}` : '';
+      console.error(`[Antigravity Gateway Error] ${error.message}${details}`);
+      process.exitCode = 1;
+    });
+    return;
+  }
+}
+const KEY_STORE = new KeyStore({
+  configDir: CONFIG_DIR, pepper: readKeyPepper(), multiKey: process.env.AGY_MULTI_KEY === '1'
+});
 const DIAGNOSTIC_LOG = new DiagnosticLog({ directory: path.join(CONFIG_DIR, 'logs') });
 let diagnosticsEnabled = false;
 const diagnosticReporter = (event, fields) => {
@@ -170,15 +217,6 @@ const DIRECT_PROVIDER = new DirectAntigravityProvider({ diagnosticReporter });
 DIRECT_PROVIDER.localAuth.agyPath = AGY_PATH;
 const ACCOUNT_STORE = new AccountStore({ configDir: CONFIG_DIR });
 const USAGE_STORE = new UsageStore({ configDir: CONFIG_DIR, onSaveError: (error) => gatewayWarn(`[Antigravity Gateway] 用量保存失败，将重试 (${error.code})`) });
-const KEY_PEPPER = readKeyPepper();
-const MULTI_KEY = process.env.AGY_MULTI_KEY === '1';
-let KEY_STORE;
-try {
-  KEY_STORE = new KeyStore({ configDir: CONFIG_DIR, pepper: KEY_PEPPER, multiKey: MULTI_KEY });
-} catch (error) {
-  console.error('[Antigravity Gateway] 多密钥模式未启用:', error.message);
-  KEY_STORE = new KeyStore({ configDir: CONFIG_DIR, pepper: '', multiKey: false });
-}
 const ACCOUNT_LABELS = new (require('./src/account-labels').AccountLabels)({ configDir: CONFIG_DIR });
 const MODEL_SETTINGS = new ModelSettings({ configDir: CONFIG_DIR });
 USAGE_STORE.onClientRequest = () => KEY_STORE.recordRequest();
@@ -193,10 +231,15 @@ USAGE_STORE.onRecord = (event) => {
   if (log) {
     if (event.model) log.model ||= event.model;
     if (event.accountId) log.account = event.accountId;
-    if (event.usage?.total_tokens) log.usage = event.usage;
+    if (event.usage?.total_tokens) {
+      log.usage ||= {};
+      for (const field of ['input_tokens', 'output_tokens', 'thinking_tokens', 'cache_read_tokens', 'total_tokens']) {
+        log.usage[field] = (log.usage[field] || 0) + (Number(event.usage[field]) || 0);
+      }
+    }
   }
 };
-const PROXY_MANAGER = new ProxyManager({ configDir: CONFIG_DIR });
+const PROXY_MANAGER = new ProxyManager({ configDir: CONFIG_DIR, directoryGuard });
 
 const ACCOUNT_POOL = new AccountPool({
   proxyManager: PROXY_MANAGER,
@@ -212,7 +255,7 @@ const OAUTH_FLOW = new OAuthFlow({ agyPath: AGY_PATH });
 // The management console gets its own flow so a browser-side add never
 // interferes with the foreground terminal's `add` command.
 const ADMIN_OAUTH = new AdminOAuth({
-  flowFactory: () => new OAuthFlow({ agyPath: AGY_PATH, openBrowserImpl: async () => false }),
+  flowFactory: ({ fetchImpl }) => new OAuthFlow({ agyPath: AGY_PATH, fetchImpl, openBrowserImpl: async () => false }),
   accountStore: ACCOUNT_STORE,
   accountPool: ACCOUNT_POOL,
   quotaManager: QUOTA_MANAGER,
@@ -260,16 +303,18 @@ function stopDiagnosticHeartbeat() {
 const activeWorkers = new Set();
 const activeControllers = new Set();
 const activeRequests = new Set();
-let modelCache = { at: 0, models: [], error: null };
+let modelCache = { at: 0, attemptedAt: 0, models: [], error: null };
+let modelRefresh;
 let cloudcodeModelCache = { at: 0, models: [] };
 let versionCache = null;
 
 const requestSlots = executionSlots;
 // Admit uploads before allocating/normalizing complete request bodies.
 const uploadSlots = new Semaphore(MAX_CONCURRENCY, MAX_QUEUE);
-const mediaSlots = new Semaphore(Math.max(1, Number(process.env.ANTIGRAVITY_GATEWAY_MEDIA_CONCURRENCY || 4)), MAX_QUEUE);
+const mediaAdmission = new MediaAdmission();
+const mediaSlots = mediaAdmission.slots;
 const imageSlots = new Semaphore(Math.max(1, Number(process.env.ANTIGRAVITY_GATEWAY_IMAGE_CONCURRENCY || 4)), MAX_QUEUE);
-const resolvedMediaBudget = new ByteBudget(Number(process.env.ANTIGRAVITY_GATEWAY_RESOLVED_MEDIA_MEMORY_BYTES || 512 * 1024 * 1024));
+const resolvedMediaBudget = mediaAdmission.bytes;
 const bodyBudget = new ByteBudget(Number(process.env.ANTIGRAVITY_GATEWAY_REQUEST_MEMORY_BYTES || 384 * 1024 * 1024));
 const bodyReservations = new WeakMap();
 
@@ -326,19 +371,27 @@ function directAuthDescription() {
 async function availableModels(force = false, { includeDisabled = false } = {}) {
   const visible = (items) => publicModels(items).filter(id => includeDisabled || !MODEL_SETTINGS.isDisabled(id));
   if (force) cloudcodeModelCache.at = 0;
-  if (!force && Date.now() - modelCache.at < MODEL_CACHE_MS && modelCache.models.length) return visible(modelCache.models);
-  try {
-    // The subprocess is only a Cloud Code transport. Its absence or failure
-    // must not hide working agy models behind a stale cache.
-    const models = await PROVIDER_ROUTER.refreshModels(undefined, usesDirectTransport() ? {} : {
-      cloudcodeDiscovery: () => listModels({ agyPath: AGY_PATH, prefixArgs: AGY_PREFIX_ARGS })
-    });
-    if (!models.length) throw new GatewayError('`agy models` 没有返回可识别的模型 ID。', { code: 'empty_model_catalog', status: 503 });
-    modelCache = { at: Date.now(), models, error: null };
-  } catch (error) {
-    modelCache = { at: Date.now(), models: modelCache.models, error };
-    if (!modelCache.models.length) throw error;
+  const fresh = Date.now() - modelCache.at < MODEL_CACHE_MS;
+  const backingOff = modelCache.error && Date.now() - modelCache.attemptedAt < 5000;
+  if (!force && ((fresh && !modelCache.error) || backingOff)) {
+    if (!modelCache.models.length && modelCache.error) throw modelCache.error;
+    return visible(modelCache.models);
   }
+  if (!modelRefresh) {
+    modelRefresh = (async () => {
+      const attemptedAt = Date.now();
+      try {
+        const models = await PROVIDER_ROUTER.refreshModels(undefined, usesDirectTransport() ? {} : {
+          cloudcodeDiscovery: () => listModels({ agyPath: AGY_PATH, prefixArgs: AGY_PREFIX_ARGS })
+        });
+        modelCache = { at: Date.now(), attemptedAt, models, error: null };
+      } catch (error) {
+        modelCache = { ...modelCache, attemptedAt, error };
+        if (!modelCache.models.length) throw error;
+      }
+    })().finally(() => { modelRefresh = null; });
+  }
+  await modelRefresh;
   return visible(modelCache.models);
 }
 
@@ -357,31 +410,29 @@ function preferredFastModel(models) {
   return selectPreferredFastModel(models, { fastModel: FAST_MODEL, defaultModel: DEFAULT_MODEL });
 }
 
-async function resolveModel(requested, { preferFast = false } = {}) {
+function checkModelAccess(model) {
+  KEY_STORE.checkModel(model);
+  if (MODEL_SETTINGS.isDisabled(model)) {
+    throw new GatewayError(`模型 ${model} 已在管理后台停用。`, { code: 'model_disabled', status: 404 });
+  }
+  return model;
+}
+
+async function resolveModel(requested, { preferFast = false, image = false } = {}) {
   const aliases = configuredAliases();
-  const original = requested || DEFAULT_MODEL;
-  KEY_STORE.checkModel(original);
-  const mapped = Object.prototype.hasOwnProperty.call(aliases, original) ? aliases[original] : original;
-  if (mapped !== original) KEY_STORE.checkModel(mapped);
-  if (MODEL_SETTINGS.isDisabled(mapped)) {
-    throw new GatewayError(`模型 ${mapped} 已在管理后台停用。`, { code: 'model_disabled', status: 404 });
+  const original = requested || (image ? DEFAULT_IMAGE_MODEL : DEFAULT_MODEL);
+  const log = requestContext();
+  if (log && !log.model) log.model = original;
+  checkModelAccess(original);
+  const mapped = Object.hasOwn(aliases, original) ? aliases[original] : original;
+  if (mapped !== original) checkModelAccess(mapped);
+  let model = image ? imageModelName(mapped) : mapped;
+  if (preferFast) {
+    try { model = preferredFastModel(await availableCloudCodeModels()); }
+    catch { model = FAST_MODEL || DEFAULT_MODEL; }
   }
-  const logContext = requestContext();
-  if (logContext && !logContext.model) logContext.model = mapped;
-  // Normal requests preserve the exact client model ID. Aliases are opt-in,
-  // exact mappings only. Cloud Code Auto Mode classifiers can use its faster
-  // route.
-  if (!preferFast) {
-    return mapped;
-  }
-  try {
-    return preferredFastModel(await availableCloudCodeModels());
-  } catch {
-    // Model discovery is advisory. Even an Auto Mode classifier must still be
-    // allowed to reach the upstream service when the local catalog is stale or
-    // temporarily unavailable.
-    return FAST_MODEL || DEFAULT_MODEL;
-  }
+  if (model !== mapped) checkModelAccess(model);
+  return model;
 }
 
 async function upstreamModelDiagnostic(error, model) {
@@ -587,7 +638,7 @@ function identityTrace(identity = {}) {
 }
 
 function authorized(req) {
-  return Boolean(keyContext.current()) || (!API_KEY && !MULTI_KEY) || KEY_STORE.legacyMatches(req);
+  return Boolean(keyContext.current()) || (!API_KEY && !KEY_STORE.multiKey) || KEY_STORE.legacyMatches(req);
 }
 
 async function readBuffer(req) {
@@ -695,16 +746,12 @@ async function argonVideoFallbackModel() {
 
 async function runTurn(normalized, model, signal, { sessionId, routingKey, requestId, clientId, clientLabel, auxiliaryScope, nativeCompaction, nativeClientProfile, onDelta, onThinkingDelta, onAdmitted, onUpstreamAccepted, rateLimitRetry, reuseConversation = false, mediaScope = '', publicBaseUrl = '' } = {}) {
   const releaseRequest = usesDirectTransport() ? () => {} : await requestSlots.acquire(signal);
-  let releaseMedia;
+  let mediaLease;
   try {
-    if ((normalized.messages || []).some(m => (m.parts || []).some(p => p.type === 'media' || p.media?.length))) releaseMedia = await mediaSlots.acquire(signal);
+    if (hasMedia(normalized)) mediaLease = await mediaAdmission.acquire(signal);
   } catch (error) { releaseRequest(); throw error; }
-  const mediaReservations = [];
-  const reserveBytes = bytes => {
-    try { mediaReservations.push(resolvedMediaBudget.acquire(bytes * 4)); }
-    catch (error) { throw new MultimediaError(error.message, { code: error.code, status: error.status }); }
-  };
-  const release = () => { mediaReservations.splice(0).forEach(f => f()); releaseMedia?.(); releaseRequest(); };
+  const reserveBytes = mediaLease?.reserve;
+  const release = () => { mediaLease?.release(); releaseRequest(); };
   const taskScope = auxiliaryScope ? { auxiliaryScope } : {};
   if (usesDirectTransport()) {
     try {
@@ -770,12 +817,13 @@ async function runTurn(normalized, model, signal, { sessionId, routingKey, reque
         if ((args.ImagePaths || []).length !== references.length) {
           throw new GatewayError('生图工具引用了不存在或非图片类型的附件。', { code: 'invalid_image_reference', status: 400 });
         }
+        const imageModel = await resolveModel(DEFAULT_IMAGE_MODEL, { image: true });
         const imageStartedAt = Date.now();
         const releaseImage = await imageSlots.acquire(signal);
         let generated, saved;
         try {
           generated = await ACCOUNT_POOL.generateImage({
-            prompt: args.Prompt,
+            model: imageModel, prompt: args.Prompt,
             aspectRatio: args.AspectRatio || '1:1',
             images: references
           }, {
@@ -785,7 +833,7 @@ async function runTurn(normalized, model, signal, { sessionId, routingKey, reque
             bindRouting: false,
             accountId: raw.accountId,
             onAccountSelected: ({ accountId, email, source, attempt }) => {
-              gatewayLog(`[Antigravity Gateway] 生图账号=${email || accountId} source=${source} model=gemini-3.1-flash-image attempt=${attempt} ${trace}`);
+              gatewayLog(`[Antigravity Gateway] 生图账号=${email || accountId} source=${source} model=${imageModel} attempt=${attempt} ${trace}`);
             }
           });
           saved = await MEDIA_STORE.saveAsync(Buffer.from(generated.data, 'base64'), {
@@ -963,7 +1011,9 @@ async function generateImages(payload, req, signal, references = []) {
   const count = Math.max(1, Math.min(4, Number(payload.n) || 1));
   const prompt = String(payload.prompt || '').trim();
   if (!prompt) throw new GatewayError('生图请求缺少 prompt。', { code: 'image_prompt_missing', status: 400 });
-  if (payload.model) await resolveModel(payload.model);
+  const model = await resolveModel(payload.model, { image: true });
+  const log = requestContext();
+  if (log) log.upstreamModel = model;
   const scope = clientScope(req);
   const identity = clientSessionIdentity(req, payload, { model: payload.model, messages: [{ role: 'user', text: prompt, parts: references }] });
   const trace = identityTrace(identity);
@@ -971,13 +1021,14 @@ async function generateImages(payload, req, signal, references = []) {
   let accountId = '';
   for (let index = 0; index < count; index += 1) {
     const result = await ACCOUNT_POOL.generateImage({
-      prompt,
+      model, prompt,
       aspectRatio: payload.aspect_ratio || aspectRatioFromSize(payload.size),
       images: references
     }, {
       signal, sessionId: identity.sessionId, routingKey: identity.routingKey, accountId,
       onAccountSelected: ({ accountId: selected, email, source, attempt }) => {
-        gatewayLog(`[Antigravity Gateway] 生图账号=${email || selected} source=${source} model=gemini-3.1-flash-image attempt=${attempt} ${trace}`);
+        if (log) log.account = selected;
+        gatewayLog(`[Antigravity Gateway] 生图账号=${email || selected} source=${source} model=${model} attempt=${attempt} ${trace}`);
       }
     });
     accountId = result.accountId;
@@ -1080,7 +1131,7 @@ async function testAdminModel(id) {
   const started = Date.now();
   // Use a short-lived, model-scoped key so management probes do not depend
   // on the optional legacy client key or charge a user's client key.
-  const probe = MULTI_KEY ? KEY_STORE.create({ name: '后台模型测试', models: [id],
+  const probe = KEY_STORE.multiKey ? KEY_STORE.create({ name: '后台模型测试', models: [id],
     expiresAt: new Date(Date.now() + 60000).toISOString(), actor: 'admin-model-test' }) : null;
   try {
     const response = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, {
@@ -1093,6 +1144,11 @@ async function testAdminModel(id) {
   } finally {
     if (probe) KEY_STORE.remove(probe.key.id);
   }
+}
+
+function streamStartHooks(req, start) {
+  return usesDirectTransport() && req.headers['x-agy-defer-stream-start'] !== '0'
+    ? { onUpstreamAccepted: start } : { onAdmitted: start };
 }
 
 async function handleAnthropic(payload, req, res, signal) {
@@ -1110,7 +1166,7 @@ async function handleAnthropic(payload, req, res, signal) {
   const onAdmitted = () => { if (normalized.stream && !stopHeartbeat) stopHeartbeat = beginSse(res); };
   const liveEmitter = textStreamingAllowed(normalized, { direct: usesDirectTransport() }) ? createAnthropicTextEmitter(res, normalized.model || model) : null;
   let result;
-  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), onAdmitted, onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
+  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), ...streamStartHooks(req, onAdmitted), onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
   SESSION_MANAGER.bindToolCalls(identity, result.toolCalls);
   const body = anthropicResponse(normalized.model || model, result);
   if (liveEmitter) liveEmitter.finish(body);
@@ -1130,7 +1186,7 @@ async function handleChat(payload, req, res, signal) {
   const onAdmitted = () => { if (normalized.stream && !stopHeartbeat) stopHeartbeat = beginSse(res); };
   const liveEmitter = textStreamingAllowed(normalized, { direct: usesDirectTransport() }) ? createChatTextEmitter(res, normalized.model || model, { includeUsage: normalized.includeUsage }) : null;
   let result;
-  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), rateLimitRetry: rateLimitRetry(req, payload), onAdmitted, onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
+  try { result = await runTurnWithModelDiagnostic(normalized, model, signal, { ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), rateLimitRetry: rateLimitRetry(req, payload), ...streamStartHooks(req, onAdmitted), onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined }); } finally { stopHeartbeat?.(); }
   SESSION_MANAGER.bindToolCalls(identity, result.toolCalls);
   const body = chatResponse(normalized.model || model, result);
   if (liveEmitter) liveEmitter.finish(body);
@@ -1146,8 +1202,6 @@ async function handleResponses(payload, req, res, signal) {
     throw new GatewayError('previous_response_id 不属于当前客户端会话。', { code: 'previous_response_not_found', status: 400 });
   }
   const normalized = await normalizeResponsesAsync(payload, previous, { signal });
-  const pendingToolCalls = new Map(previous ? normalized.pendingToolCalls
-    : SESSION_MANAGER.recoverResponseToolCalls(req, payload, normalized.messages));
   const logContext = requestContext();
   if (logContext) { logContext.stream = Boolean(normalized.stream); logContext.bytes = Number(req.bodyBytes) || 0; }
   const model = await resolveModel(normalized.model);
@@ -1167,44 +1221,46 @@ async function handleResponses(payload, req, res, signal) {
   const sessionId = identity.sessionId;
   // A relay can hold the client stream itself while we wait for upstream
   // headers. Keep the response uncommitted so a refusal can carry Retry-After.
-  const waitForUpstream = usesDirectTransport() && req.headers['x-agy-defer-stream-start'] !== '0';
   try {
     result = await runTurnWithModelDiagnostic(normalized, model, signal, {
       ...identity, mediaScope: clientScope(req), publicBaseUrl: requestBaseUrl(req), rateLimitRetry: rateLimitRetry(req, payload),
-      onAdmitted: waitForUpstream ? undefined : onAdmitted,
-      onUpstreamAccepted: waitForUpstream ? onAdmitted : undefined,
+      ...streamStartHooks(req, onAdmitted),
       onDelta: liveEmitter?.onDelta, onThinkingDelta: normalized.includeThinking ? liveEmitter?.onThinkingDelta : undefined
     });
   } finally { stopHeartbeat?.(); }
   SESSION_MANAGER.bindToolCalls(identity, result.toolCalls);
   const body = responsesResponse(normalized.model || model, result, responseId);
-  for (const call of result.toolCalls) pendingToolCalls.set(call.id, call.kind === 'custom' ? 'custom' : 'function');
-  const stored = SESSION_MANAGER.bindResponse(responseId, req, {
-    sessionId,
-    ...(identity.anonymousTask ? { anonymousTask: true } : {}),
-    routingKey: identity.routingKey,
-    system: normalized.system,
-    instructions: normalized.instructions,
-    instructionMessages: normalized.instructionMessages || [],
-    instructionPrefixLength: normalized.instructionPrefixLength,
-    pendingToolCalls: [...pendingToolCalls],
-    messages: [...normalized.messages, {
-      role: 'assistant',
-      text: result.text || '',
-      parts: [
-        ...(result.text ? [{ type: 'text', text: result.text }] : []),
-        ...result.toolCalls.map((call) => ({
-          type: 'tool_call',
-          id: call.id,
-          name: call.name,
-          arguments: call.arguments,
-          ...(call.kind === 'custom' ? { kind: 'custom', input: call.input } : {}),
-          ...(call.thoughtSignature ? { thoughtSignature: call.thoughtSignature } : {})
-        }))
-      ]
-    }]
-  }, payload, body.output);
-  body.store = stored;
+  body.store = false;
+  if (payload.store !== false) {
+    const pendingToolCalls = new Map(previous ? normalized.pendingToolCalls
+      : SESSION_MANAGER.recoverResponseToolCalls(req, payload, normalized.messages));
+    for (const call of result.toolCalls) pendingToolCalls.set(call.id, call.kind === 'custom' ? 'custom' : 'function');
+    body.store = SESSION_MANAGER.bindResponse(responseId, req, {
+      sessionId,
+      ...(identity.anonymousTask ? { anonymousTask: true } : {}),
+      routingKey: identity.routingKey,
+      system: normalized.system,
+      instructions: normalized.instructions,
+      instructionMessages: normalized.instructionMessages || [],
+      instructionPrefixLength: normalized.instructionPrefixLength,
+      pendingToolCalls: [...pendingToolCalls],
+      messages: [...normalized.messages, {
+        role: 'assistant',
+        text: result.text || '',
+        parts: [
+          ...(result.text ? [{ type: 'text', text: result.text }] : []),
+          ...result.toolCalls.map((call) => ({
+            type: 'tool_call',
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+            ...(call.kind === 'custom' ? { kind: 'custom', input: call.input } : {}),
+            ...(call.thoughtSignature ? { thoughtSignature: call.thoughtSignature } : {})
+          }))
+        ]
+      }]
+    }, payload, body.output);
+  }
   if (liveEmitter) liveEmitter.finish(body);
   else if (normalized.stream) emitResponsesStream(res, body);
   else sendJson(res, 200, body, { 'x-antigravity-model': model });
@@ -1248,7 +1304,7 @@ async function requestHandler(req, res) {
         diagnosticLog: DIAGNOSTIC_LOG,
         listModels: (force) => availableModels(force, { includeDisabled: true }),
         modelInfo: (id) => codexModelInfo(id, 0),
-        modelDiscovery: () => ({ discoveredAt: modelCache.at ? new Date(modelCache.at).toISOString() : null, stale: Boolean(modelCache.error), error: modelCache.error ? '上游发现失败，保留上次目录' : null }),
+        modelDiscovery: () => ({ attemptedAt: modelCache.attemptedAt ? new Date(modelCache.attemptedAt).toISOString() : null, discoveredAt: modelCache.at ? new Date(modelCache.at).toISOString() : null, stale: Boolean(modelCache.error), error: modelCache.error ? '上游发现失败，保留上次目录' : null }),
         testModel: testAdminModel,
         catalogs: async () => { const models = await availableModels(); return { codex: codexCatalogBody(models), claude: claudeConfigBody(models) }; },
         modelSettings: MODEL_SETTINGS,
@@ -1376,8 +1432,7 @@ async function requestHandler(req, res) {
     if (req.method === 'POST' && route === '/v1/images/edits') return await handleImageEdit(req, res, controller.signal);
     if (req.method === 'POST' && route === '/v1/messages/count_tokens') {
       const payload = await readJson(req);
-      const text = JSON.stringify(payload.system || '') + JSON.stringify(payload.messages || []) + JSON.stringify(payload.tools || []);
-      sendJson(res, 200, { input_tokens: Math.max(1, Math.ceil(text.length / 4)) }, { 'x-token-count-estimated': 'true' });
+      sendJson(res, 200, { input_tokens: estimateAnthropicInputTokens(payload) }, { 'x-token-count-estimated': 'true' });
       return;
     }
     const payload = await readJson(req);
@@ -1487,51 +1542,20 @@ function createServer({ directoryGuard = null } = {}) {
 }
 
 if (require.main === module) {
-  if (CLI_ARGS.help) { printHelp(); return; }
-  if (CLI_ARGS.version) { console.log(GATEWAY_VERSION); return; }
-  if (CLI_ARGS.serviceRequested) {
-    void manageService(CLI_ARGS.serviceAction, {
-      configDir: CONFIG_DIR,
-      gatewayFile: __filename
-    }).then((message) => console.log(message)).catch((error) => {
-      const details = error.details ? `\n${error.details}` : '';
-      console.error(`[Antigravity Gateway Error] ${error.message}${details}`);
-      process.exitCode = 1;
-    });
-    return;
-  }
-  if (CLI_ARGS.stats) { console.log(renderUsageSummary(USAGE_STORE, ACCOUNT_POOL, QUOTA_MANAGER)); return; }
-  if (CLI_ARGS.codexCatalogPath) { console.log(codexCatalogPath()); return; }
-  if (CLI_ARGS.claudeConfigPath) { console.log(claudeConfigPath()); return; }
-  if (CLI_ARGS.diagnoseRequest) {
-    try {
-      const { diagnoseRequestFile } = require('./src/client-compat-diagnose');
-      const report = diagnoseRequestFile(CLI_ARGS.diagnoseRequest, {
-        protocol: CLI_ARGS.protocol || '',
-        model: CLI_ARGS.model || ''
-      });
-      console.log(JSON.stringify(report, null, 2));
-    } catch (error) {
-      console.error(`[Antigravity Gateway Error] 请求诊断失败：${error.message}`);
-      process.exitCode = 1;
-    }
-    return;
-  }
   if (CLI_ARGS.models || CLI_ARGS.claudeConfig) {
-    void availableModels(true).then((models) => {
+    return availableModels(true).then((models) => {
       console.log(CLI_ARGS.models ? displayModels(models).join('\n') : JSON.stringify(claudeConfigBody(models), null, 2));
     }).catch((error) => {
       console.error(`[Antigravity Gateway Error] ${error.message}`);
       process.exitCode = 1;
     });
-    return;
   }
   if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
     console.error('[Antigravity Gateway Error] 端口必须是 1-65535 的整数。');
     process.exitCode = 1;
     return;
   }
-  if (!isLoopbackHost(HOST) && !API_KEY && !MULTI_KEY) {
+  if (!isLoopbackHost(HOST) && !API_KEY && !KEY_STORE.multiKey) {
     console.error('[Antigravity Gateway Error] 非本机监听必须设置 ANTIGRAVITY_GATEWAY_API_KEY 或启用 AGY_MULTI_KEY=1。');
     process.exitCode = 1;
     return;
@@ -1699,16 +1723,42 @@ module.exports = {
 
 }
 
-const daemonStart = require.main === module && ![
+const informationQuery = [
   'help', 'version', 'serviceRequested', 'stats', 'codexCatalogPath',
-  'claudeConfigPath', 'models', 'claudeConfig', 'diagnoseRequest'
+  'claudeConfigPath', 'diagnoseRequest'
 ].some(key => CLI_ARGS[key]);
-if (daemonStart) {
-  void acquireDirectoryGuard(CONFIG_DIR).then(guard => {
-    try { initializeGateway(guard); }
+const catalogQuery = require.main === module && !informationQuery && (CLI_ARGS.models || CLI_ARGS.claudeConfig);
+const daemonStart = require.main === module && !informationQuery && !catalogQuery;
+
+if (daemonStart || catalogQuery) {
+  void acquireDirectoryGuard(CONFIG_DIR).then(async guard => {
+    try { await initializeGateway(guard); }
     catch (error) { guard.close(); throw error; }
+    finally { if (catalogQuery) guard.close(); }
   }).catch(error => {
+    if (catalogQuery && error.code === 'data_directory_busy') {
+      try {
+        const catalogs = createCatalogHelpers({ configDir: CONFIG_DIR });
+        const file = CLI_ARGS.models ? catalogs.codexCatalogPath() : catalogs.claudeConfigPath();
+        const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const models = CLI_ARGS.models ? snapshot.data?.map(item => item.id) : snapshot.modelPicker?.options?.map(item => item.model);
+        if (!Array.isArray(models) || !models.every(model => typeof model === 'string' && model.trim())) throw Error('目录格式无效');
+        console.error('[Antigravity Gateway] 数据目录正在使用，显示网关上次保存的模型目录。');
+        console.log(CLI_ARGS.models ? models.join('\n') : JSON.stringify(snapshot, null, 2));
+        return;
+      } catch {
+        console.error('[Antigravity Gateway Error] 数据目录正在使用，暂无可读取的模型目录快照。');
+        process.exitCode = 1;
+        return;
+      }
+    }
     console.error(`[Antigravity Gateway Error] ${error.message}`);
     process.exitCode = 1;
   });
+} else if (require.main === module) {
+  try { initializeGateway(); }
+  catch (error) {
+    console.error(`[Antigravity Gateway Error] ${error.message}`);
+    process.exitCode = 1;
+  }
 } else initializeGateway();

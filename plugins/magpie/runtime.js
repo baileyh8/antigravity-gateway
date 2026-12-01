@@ -31,7 +31,9 @@ const {
   closeSchemaWorkers,
 } = require("../../src/schema-contract");
 const { createPoolDispatch } = require("./pool-dispatch");
-const { prepareNativeMultimodal } = require("../../src/protocol");
+const { requirePoolLogin } = require("./pool-identity");
+const { hasMedia } = require("../../src/media-admission");
+const { mediaAdmission } = require("./request-body");
 const { MediaStore } = require("../../src/multimedia");
 
 async function createRuntime(options = {}) {
@@ -74,7 +76,7 @@ async function createRuntime(options = {}) {
       return transport.fetch(url, init);
     };
     const store = new AccountStore({ configDir });
-    const proxies = new ProxyManager({ configDir, requireBinding: true });
+    const proxies = new ProxyManager({ configDir, requireBinding: true, directoryGuard: guard });
     usage = new UsageStore({ configDir });
     log = new RequestLog({ configDir, retentionDays: 30 });
     const diagnostics = new DiagnosticLog({
@@ -122,6 +124,7 @@ async function createRuntime(options = {}) {
       model,
       opts = {},
     ) => {
+      await requirePoolLogin(getAuth);
       if (modelSettings.isDisabled(model))
         throw Object.assign(new Error("模型已停用"), {
           status: 404,
@@ -141,6 +144,7 @@ async function createRuntime(options = {}) {
       row.stream = normalized.stream === true;
       usage.recordClientRequest();
       return runRequestLog(row, async () => {
+        let mediaLease;
         try {
           let upstreamRequest = normalized;
           if (!opts.imagePath) {
@@ -159,11 +163,13 @@ async function createRuntime(options = {}) {
                   : {}),
               },
             };
-            const resolved = await media.resolveNormalized(withDefaults, {
-              scope: "magpie",
-              signal: opts.signal,
-            });
-            upstreamRequest = prepareNativeMultimodal(resolved).normalized;
+            upstreamRequest = withDefaults;
+            if (hasMedia(withDefaults)) {
+              mediaLease = await mediaAdmission.acquire(opts.signal);
+              upstreamRequest = await media.resolveNormalized(withDefaults, {
+                scope: "magpie", signal: opts.signal, reserveBytes: mediaLease.reserve,
+              });
+            }
           }
           const session = new Headers(headers).get("x-magpie-session") || "";
           const result = await dispatch(
@@ -173,6 +179,12 @@ async function createRuntime(options = {}) {
             model,
             {
               ...opts,
+              finalize: (raw) => {
+                // Upstream tokens were consumed even if the client's contract
+                // subsequently rejects this response.
+                row.usage = raw.usage;
+                return opts.finalize ? opts.finalize(raw) : raw;
+              },
               sessionId: session,
               requestId: row.requestId,
               onDelta: (text, part) => {
@@ -189,13 +201,13 @@ async function createRuntime(options = {}) {
             },
           );
           row.status = 200;
-          row.usage = result.usage;
           return result;
         } catch (error) {
-          row.status = error.status || 500;
-          row.code = error.code || "plugin_error";
+          row.status = opts.signal?.aborted ? 499 : error.status || 500;
+          row.code = opts.signal?.aborted ? "request_aborted" : error.code || "plugin_error";
           throw error;
         } finally {
+          mediaLease?.release();
           row.latencyMs = Date.now() - row.at;
           usage.recordRequestMetrics(row);
           log.record(row);

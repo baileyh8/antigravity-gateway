@@ -93,6 +93,18 @@ test("installed runtime isolates its store and authenticates management; importe
     400,
   );
   assert.equal(runtime.store.list().length, 1);
+  runtime.pool.updateAccount("fixture", { weight: 7 });
+  await request("proxies", { id: "second", url: "http://127.0.0.1:2" });
+  const release = runtime.proxies.holdBinding("fixture", runtime.proxies.boundProxy("fixture"));
+  const replacement = { id: "fixture", email: "fixture@example.invalid", accessToken: "refreshed" };
+  assert.equal((await request("accounts/import", { proxyId: "second", account: replacement })).status, 409);
+  assert.equal(runtime.store.list()[0].accessToken, "synthetic");
+  assert.equal((await request("accounts/import", { proxyId: "fixture", account: replacement })).status, 200);
+  release();
+  assert.equal(runtime.store.list()[0].enabled, false);
+  assert.equal(runtime.store.list()[0].weight, 7);
+  assert.equal(runtime.store.list()[0].accessToken, "refreshed");
+  assert.equal(runtime.pool.entries.get("fixture").account.enabled, false);
 
   // Exercise the real logging/usage wrapper through the same provider fetch
   // installed by Magpie, while replacing only Google with a synthetic result.
@@ -147,4 +159,95 @@ test("installed runtime isolates its store and authenticates management; importe
   assert.equal(latest.data.summary.totals.requests,2);
   assert.equal(latest.data.summary.totals.ttftSamples,1);
   assert.equal(latest.data.items[0].ttftMs,null);
+
+  const chat = (options, signal) => loader.fetch(loader.baseURL+"/chat/completions", {
+    method: "POST", signal, body: JSON.stringify({
+      model: "gemini-fixture", messages: [{ role: "user", content: "fixture" }], ...options,
+    }),
+  });
+  const tool = { type: "function", function: { name: "read_meter", parameters: { type: "object", properties: {} } } };
+  const calls = [{ id: "fixture", name: "read_meter", arguments: {}, thoughtSignature: "fixture-signature" }];
+  const tokens = { input_tokens: 11, output_tokens: 3 };
+  await t.test("ordinary chat advertises only client tools; final status and consumed tokens agree with logs", async () => {
+    const advertised = [];
+    entry.provider.send = async normalized => {
+      advertised.push(normalized.tools.map(tool => tool.name));
+      return { text: "OK", toolCalls: [], usage: tokens };
+    };
+    assert.equal((await chat({})).status, 200);
+    entry.provider.send = async normalized => {
+      advertised.push(normalized.tools.map(tool => tool.name));
+      return { text: "", toolCalls: calls, usage: tokens };
+    };
+    const valid = await chat({ tools: [tool] });
+    assert.equal(valid.status, 200);
+    const delivered = (await valid.json()).choices[0].message.tool_calls[0];
+    assert.equal(delivered.function.name, "read_meter");
+    assert.equal(delivered.extra_content.google.thought_signature, "fixture-signature");
+    assert.deepEqual(advertised, [[], ["read_meter"]]);
+    for (const opts of [{}, { tools: [{ ...tool, function: { ...tool.function, name: "other" } }] }]) {
+      const invalid = await chat(opts);
+      assert.equal(invalid.status, 502);
+      assert.equal((await invalid.json()).error.code, "invalid_tool_call");
+    }
+    entry.provider.send = async () => ({ text: "invalid json", toolCalls: [], usage: tokens });
+    const invalidJson = await chat({ response_format: { type: "json_schema", json_schema: {
+      name: "fixture", schema: { type: "object" },
+    } } });
+    assert.equal(invalidJson.status, 502);
+    assert.equal((await invalidJson.json()).error.code, "invalid_structured_output");
+    await runtime.log.flush();
+    const failed = runtime.log.query({ model: "gemini-fixture" }).items.filter(row => row.status === 502);
+    assert.equal(failed.length, 3);
+    assert.ok(failed.every(row => row.account === "fixture" && row.input === 11 && row.output === 3));
+  });
+
+  await t.test("media slots and byte budgets release after cancellation, over-budget input and success", async () => {
+    const { mediaAdmission, bodyBudget } = require("../plugins/magpie/request-body");
+    const { slots, bytes } = mediaAdmission;
+    const old = { slots: slots.limit, bytes: bytes.limit, body: bodyBudget.limit };
+    let resume;
+    const held = new Promise(resolve => { resume = resolve; });
+    let notify;
+    const started = new Promise(resolve => { notify = resolve; });
+    const withMedia = { messages: [{ role: "user", content: [
+      { type: "image_url", image_url: { url: "data:image/png;base64,YWJj" } },
+    ] }] };
+    slots.limit = 1;
+    let active;
+    try {
+      entry.provider.send = async () => { notify(); await held; return { text: "OK", toolCalls: [], usage: tokens }; };
+      active = chat(withMedia);
+      await started;
+      assert.equal(bytes.used, 12);
+      assert.equal(slots.active, 1);
+      const controller = new AbortController();
+      const pending = chat(withMedia, controller.signal);
+      for (let i = 0; !slots.waiters.length && i < 100; i++) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(slots.waiters.length, 1);
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+      assert.equal(slots.waiters.length, 0);
+      resume();
+      assert.equal((await active).status, 200);
+      assert.equal(bytes.used, 0);
+      bytes.limit = 10;
+      const rejected = await chat(withMedia);
+      assert.equal(rejected.status, 503);
+      assert.equal((await rejected.json()).error.code, "memory_budget_exceeded");
+      assert.equal(slots.active, 0);
+      assert.equal(bytes.used, 0);
+      bodyBudget.limit = 4;
+      const rejectedBody = await chat({});
+      assert.equal(rejectedBody.status, 503);
+      assert.equal((await rejectedBody.json()).error.code, "memory_budget_exceeded");
+      assert.equal(bodyBudget.used, 0);
+    } finally {
+      resume();
+      await active;
+      slots.limit = old.slots;
+      bytes.limit = old.bytes;
+      bodyBudget.limit = old.body;
+    }
+  });
 });

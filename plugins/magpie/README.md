@@ -16,15 +16,17 @@ Magpie 社区已停止向新用户提供其先前的直连插件，原因是 Goo
 
 在 **AGY → 模型** 查看各档的输入类型。支持视频的 Hydrogen 接受带 MIME 的视频附件。通过 Chat API 提交 MP4 时，内容块用 `video_url`，值为 `{"url":"data:video/mp4;base64,…"}`。通过 Magpie Responses 提交时使用 `input_file`，提供 `filename` 与带 MIME 的 `file_data`。用实际文件的完整 Base64 替换省略号。
 
+从远程客户端上传附件时也可提供公网 HTTP(S) URL。客户端本地文件请以内联数据提交。插件默认允许 4 个请求同时解析媒体，聊天 JSON 上限为 64 MiB，解析媒体共享 512 MiB 内存预算。
+
 在同一页启用 `gemini-3.1-flash-image` 后刷新供应商目录。具备生图授权的已绑定账号可在 Magpie 的生图入口调用这个模型。外部调用方从 `GET /v1/models?kind=image` 读取完整模型 ID，并将它作为 `model` 提交到 `POST /v1/images/generations`。每次传一条 `prompt`、`n: 1`；需要图片字节时设 `response_format: "b64_json"`。账号级权限、模型启停和实际出口在派发时再次检查。
 
 参考图编辑使用 `POST /v1/images/edits` 的 multipart 表单，单张参考图填 `image`，多张填 `image[]`。支持最多三张 PNG、JPEG 或 WebP，按原始字节提交。尺寸按宽高比传递，支持 1:1、2:3、3:2、3:4、4:3、9:16、16:9。例如 `1536x1024` 对应 3:2，实际像素由模型决定。质量、背景和文件格式使用模型默认值。
 
 ## 安装
 
-插件 `magpie-agy-embedded 0.4.0` 使用 Magpie 的标准 Provider 接口。安装插件无需选号补丁或独立更新器，沿用宿主已有的更新设置。原生用量页的紧凑展示另见[可选宿主界面补丁](../../docs/magpie-native-quota/README.md)。
+插件 `magpie-agy-embedded 0.4.0` 使用 Magpie 的标准 Provider 接口。安装插件无需选号补丁或独立更新器，沿用宿主已有的更新设置。原生用量页的紧凑展示另见[可选宿主界面补丁](https://github.com/baileyh8/antigravity-gateway/blob/main/docs/magpie-native-quota/README.md)。
 
-- 下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.4.0.tgz`，核对同页 `SHA256SUMS`。
+- 在 Magpie 的插件管理中使用 npm 包名 `magpie-agy-embedded`。离线安装可下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.4.0.tgz`，核对同页 `SHA256SUMS`。
 - 安装 Bun 1.3+，本次验收使用 1.3.13；原生传输资源及生产依赖随插件分发。
 - 新账号 Google OAuth 授权需安装官方 `agy`，插件从其安装文件发现登录配置；也可用插件选项 `agyPath` 指定安装路径。生成请求由插件自身发送。
 
@@ -52,6 +54,8 @@ magpie plugin login agyembedded 3
 
 默认数据目录 `~/.config/magpie-agy` 与独立网关分开，可用 `dataDir` 指定绝对路径。卸载插件保留数据，账号凭据和代理配置应作为敏感资料备份。授权、续期、模型发现、额度查询和生成均沿各账号绑定出口；缺少绑定时拒绝发送。
 
+模型设置与用量账本损坏时，先停止读写该目录的 Magpie，备份整个 `dataDir`。在插件安装目录运行 `bun src/recover-store.js "$FILE" --check`，其中 `FILE` 指向 `models.json` 或 `usage/usage-state.json`。用 `--restore` 恢复已核对的上一份快照，恢复记录保存在主文件同目录的 `store-recovery.jsonl`。用量快照依赖同目录下的 `days/`，备份和还原时一起保留。
+
 ## 页面与统计
 
 - **额度**：Magpie 原生额度页分别显示真实账号的 Gemini 和 Claude/GPT 窗口；AGY 页面桌面一行三张紧凑卡。蓝色外圈是 5 小时，紫色内圈是周。Argon 不再单列额度，Cloud Code Argon 过渡期共用 Gemini 额度，模型是否存在以上游目录为准。
@@ -77,7 +81,7 @@ Magpie 先验证调用方对池入口和模型的授权。客户端会话标识�
 
 ## 验收
 
-[本版验收记录](ACCEPTANCE.md)
+[本版验收记录](https://github.com/baileyh8/antigravity-gateway/blob/main/plugins/magpie/ACCEPTANCE.md)
 
 ```sh
 node --test tests/magpie-*.test.js
@@ -98,7 +102,9 @@ AGY 0.4.0 is an embedded Magpie provider: Google grants, fixed exits, discovery,
 
 Hydrogen video inputs use a Chat `video_url` part or a Responses `input_file` containing the video data URL. Enable the granted image model in AGY’s model settings and refresh the provider. Select it in Magpie’s image generator or request its exact ID from `GET /v1/models?kind=image` and send a prompt to `POST /v1/images/generations`.
 
-Extract the release package and run `magpie plugin add "$PWD/package"`. Set options with `magpie plugin options`, start Magpie, and choose **启用 AGY 账号池（调用入口）** under AGY sign-in (`magpie plugin login agyembedded 3`). Create a fixed proxy in the AGY page, then sign in through Google OAuth or import and link an existing account. Refresh models after adding accounts. The pool is the only generation identity; individual account references show native quota windows but publish no models and cannot generate.
+Remote clients can send media inline or by public HTTP(S) URL. Send local files inline. The default limits are four concurrent media requests, 64 MiB per chat JSON body, and a shared 512 MiB reservation budget for media processing.
+
+Install the npm package `magpie-agy-embedded` from Magpie, or extract the release package and run `magpie plugin add "$PWD/package"`. Set options with `magpie plugin options`, start Magpie, and choose **启用 AGY 账号池（调用入口）** under AGY sign-in (`magpie plugin login agyembedded 3`). Create a fixed proxy in the AGY page, then sign in through Google OAuth or import and link an existing account. Refresh models after adding accounts. The pool is the only generation identity; individual account references show native quota windows but publish no models and cannot generate.
 
 Magpie authorizes client keys against the pool and models, and records each request once under **AGY 账号池**. Actual-account usage and emails are available in the AGY page. Pool access permits internal scheduling across every enabled AGY account; native keys cannot restrict generation to an individual underlying Google login. Use separate instances/data directories when that isolation is required. Existing account-restricted keys fail closed after migration and require explicit pool authorization.
 

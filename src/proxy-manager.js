@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { ProxyAgent } = require('undici');
+const { AccountStoragePermissions } = require('./account-storage-permissions');
 
 function invalid(message, status = 400) { return Object.assign(new Error(message), { status, code: 'proxy_management_error' }); }
 function endpoint(value) {
@@ -21,8 +22,11 @@ function id(value) {
 }
 
 class ProxyManager {
-  constructor({ configDir, fetchImpl = globalThis.fetch, agentFactory = (url) => new ProxyAgent(url), requireBinding = false } = {}) {
+  constructor({ configDir, fetchImpl = globalThis.fetch, agentFactory = (url) => new ProxyAgent(url), requireBinding = false, directoryGuard = null } = {}) {
     this.file = path.join(configDir, 'proxies.json');
+    this.directoryGuard = directoryGuard;
+    this.ownedRevision = null;
+    this.permissions = new AccountStoragePermissions();
     this.fetchImpl = fetchImpl;
     this.agentFactory = agentFactory;
     this.agents = new Map();
@@ -35,7 +39,8 @@ class ProxyManager {
       if (error.code !== 'ENOENT') throw invalid('无法读取代理配置；为防止绕过绑定，拒绝启动。', 500);
       this.state = { version: 1, proxies: [], bindings: {} };
     }
-    if (this.state.version !== 1 || !Array.isArray(this.state.proxies) || !this.state.bindings || typeof this.state.bindings !== 'object' || Array.isArray(this.state.bindings)) throw invalid('代理配置格式错误。', 500);
+    const supported = this.state.version === 1 || (this.state.version === 2 && this.state.pendingBinding);
+    if (!supported || !Array.isArray(this.state.proxies) || !this.state.bindings || typeof this.state.bindings !== 'object' || Array.isArray(this.state.bindings)) throw invalid('代理配置格式错误。', 500);
     const ids = new Set();
     for (const proxy of this.state.proxies) {
       id(proxy.id); endpoint(proxy.url);
@@ -49,7 +54,9 @@ class ProxyManager {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const temporary = `${this.file}.${crypto.randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
+      fs.writeFileSync(temporary, JSON.stringify(next, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+      this.permissions.file(temporary);
+      this.permissions.preserveOwner(temporary, this.file);
       fs.renameSync(temporary, this.file);
     } finally { fs.rmSync(temporary, { force: true }); }
     this.state = next;
@@ -67,6 +74,7 @@ class ProxyManager {
   }
 
   upsert(value) {
+    if (this.state.pendingBinding) this.recoverBinding(this.accountStore);
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid('代理配置须为 JSON 对象。');
     const proxyId = id(value.id || crypto.randomUUID());
     const old = this.state.proxies.find((p) => p.id === proxyId);
@@ -80,6 +88,7 @@ class ProxyManager {
   }
 
   remove(proxyId) {
+    if (this.state.pendingBinding) this.recoverBinding(this.accountStore);
     const proxy = this.state.proxies.find((p) => p.id === proxyId);
     if (!proxy) throw invalid('代理不存在。', 404);
     if (Object.values(this.state.bindings).includes(proxyId) || this.bindingUsers.has(proxyId) || this.active.get(proxyId)) throw invalid('代理仍被账号绑定或正在使用。', 409);
@@ -88,15 +97,82 @@ class ProxyManager {
     return this.snapshot();
   }
 
-  bind(accountId, proxyId) {
+  nextBindings(accountId, proxyId) {
     if (typeof accountId !== 'string' || !accountId || ['__proto__', 'constructor', 'prototype'].includes(accountId)) throw invalid('账号 ID 无效。');
     const previous = this.state.bindings[accountId];
-    if (this.bindingUsers.has(previous) || this.active.get(previous)) throw invalid('账号代理仍有请求在途，请稍后重试。', 409);
     if (proxyId !== null && !this.state.proxies.some((p) => p.id === proxyId)) throw invalid('代理不存在。', 404);
+    if ((previous ?? null) === proxyId) return this.state.bindings;
+    if (this.bindingUsers.has(previous) || this.active.get(previous)) throw invalid('账号代理仍有请求在途，请稍后重试。', 409);
     const bindings = { ...this.state.bindings };
     if (proxyId === null) delete bindings[accountId]; else bindings[accountId] = proxyId;
-    this.save({ ...this.state, bindings });
+    return bindings;
+  }
+
+  bind(accountId, proxyId) {
+    if (this.state.pendingBinding) this.recoverBinding(this.accountStore);
+    const bindings = this.nextBindings(accountId, proxyId);
+    if (bindings !== this.state.bindings) this.save({ ...this.state, bindings });
     return this.snapshot();
+  }
+
+  // The account rename commits the change. proxies.json stores only the
+  // intended binding and a revision, so recovery never duplicates a token.
+  commitBinding(store, account, name, proxyId, writeAccount) {
+    const bindings = this.nextBindings(account.id, proxyId);
+    if (bindings === this.state.bindings) return writeAccount();
+    const revision = crypto.randomUUID();
+    const pendingBinding = { accountId: account.id, name, proxyId, revision };
+    // An older reader must refuse a directory whose account/binding decision is pending.
+    this.save({ ...this.state, version: 2, pendingBinding });
+    this.ownedRevision = revision;
+    account.bindingRevision = revision;
+    try {
+      writeAccount(revision);
+    } catch (error) {
+      if (!this.recoverBinding(store)) throw error;
+      return account;
+    }
+    this.finishBinding(bindings, true);
+    return account;
+  }
+
+  finishBinding(bindings, deferCleanup = false) {
+    const next = { ...this.state, version: 1, bindings };
+    delete next.pendingBinding;
+    try {
+      this.save(next);
+      this.ownedRevision = null;
+    } catch (error) {
+      // Keep the committed routing decision in memory, and retry the journal
+      // on the next mutation or restart if final cleanup could not be written.
+      this.state = { ...this.state, bindings };
+      if (!deferCleanup) throw error;
+    }
+  }
+
+  recoverBinding(store) {
+    this.accountStore = store;
+    if (this.directoryGuard && !this.directoryGuard.isActive()) {
+      throw invalid('数据目录的独占守护已关闭。', 503);
+    }
+    const pending = this.state.pendingBinding;
+    if (!pending) return;
+    if (this.ownedRevision !== pending.revision && !this.directoryGuard?.coversDirectory(path.dirname(this.file))) {
+      throw invalid('账号出口正在提交或等待持锁恢复，请稍后重试；停机后可运行 recover-account-binding.js。', 503);
+    }
+    if (typeof pending.accountId !== 'string' || !pending.accountId || ['__proto__', 'constructor', 'prototype'].includes(pending.accountId)
+      || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(pending.revision)
+      || (pending.proxyId !== null && !this.state.proxies.some(proxy => proxy.id === pending.proxyId))) {
+      throw invalid('账号绑定恢复记录无效。', 500);
+    }
+    const committed = store.hasBindingRevision(pending.name, pending.revision);
+    const bindings = { ...this.state.bindings };
+    if (committed) {
+      if (pending.proxyId === null) delete bindings[pending.accountId];
+      else bindings[pending.accountId] = pending.proxyId;
+    }
+    this.finishBinding(bindings);
+    return committed;
   }
 
   retire(url) {
@@ -136,6 +212,11 @@ class ProxyManager {
   // Keep refresh, generation and streaming on the binding checked at admission.
   holdBinding(accountId, expected) {
     if (!expected || this.boundProxy(accountId) !== expected) throw invalid('账号出口已变更。', 503);
+    return this.holdProxy(expected);
+  }
+
+  holdProxy(expected) {
+    if (!this.state.proxies.includes(expected)) throw invalid('选定的出口代理已变更。', 409);
     const id = expected.id;
     this.bindingUsers.set(id, (this.bindingUsers.get(id) || 0) + 1);
     let released = false;

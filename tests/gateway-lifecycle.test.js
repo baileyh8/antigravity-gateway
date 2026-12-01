@@ -29,8 +29,8 @@ async function freePort() {
   return port;
 }
 
-function start(t, dir, port) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ANTIGRAVITY_|ROBIN_|GEMINI_)/.test(k)));
+function start(t, dir, port, config = {}) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(AGY_|ANTIGRAVITY_|ROBIN_|GEMINI_)/.test(k)));
   Object.assign(env, {
     HOME: dir,
     ANTIGRAVITY_GATEWAY_CONFIG_DIR: dir,
@@ -42,6 +42,7 @@ function start(t, dir, port) {
     ANTIGRAVITY_CLI_PATH: process.execPath,
     ANTIGRAVITY_CLI_PREFIX_ARGS: JSON.stringify([path.join(__dirname, 'fixtures/fake-agy.js')])
   });
+  Object.assign(env, config);
   const child = spawn(process.execPath, ['--require', path.join(__dirname, 'fixtures/lifecycle-preload.js'), path.join(__dirname, '../antigravity-gateway.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.output = '';
   child.stdout.on('data', data => { child.output += data; });
@@ -126,4 +127,27 @@ test('SIGTERM 排空超过十秒的后台事务后才交接目录', { timeout: 2
   successor.kill('SIGTERM');
   const [successorCode] = await successor.finished;
   assert.equal(successorCode, 0, successor.output);
+});
+
+test('explicit multi-key configuration must initialize before listening', { timeout: 12000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-auth-start-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const port = await freePort();
+  for (const file of [path.join(dir, 'absent'), dir]) {
+    const child = start(t, dir, port, { AGY_MULTI_KEY: '1', AGY_KEY_PEPPER_FILE: file });
+    const [code] = await child.finished;
+    assert.equal(code, 1);
+    assert.match(child.output, /pepper/i);
+    await assert.rejects(fetch(`http://127.0.0.1:${port}/`));
+  }
+  for (const config of [{ AGY_MULTI_KEY: '1', AGY_KEY_PEPPER: 'fixture-pepper' }, { ANTIGRAVITY_GATEWAY_API_KEY: 'fixture-master' }, {}]) {
+    const child = start(t, dir, port, config);
+    const api = `http://127.0.0.1:${port}/v1/messages/count_tokens`;
+    const count = (headers = {}) => fetch(api, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: '{}' });
+    await waitFor(async () => { try { await count(); return true; } catch { return false; } }, 'test gateway did not listen');
+    assert.equal((await count()).status, Object.keys(config).length ? 401 : 200);
+    if (config.ANTIGRAVITY_GATEWAY_API_KEY) assert.equal((await count({ authorization: 'Bearer fixture-master' })).status, 200);
+    child.kill('SIGTERM');
+    assert.equal((await child.finished)[0], 0);
+  }
 });

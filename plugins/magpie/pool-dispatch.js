@@ -1,7 +1,7 @@
 "use strict";
 
 const { createHash } = require("node:crypto");
-const { isPoolLogin } = require("./pool-identity");
+const { requirePoolLogin } = require("./pool-identity");
 const { grantedImage, validateImageResult } = require("./image-route");
 const { acceptsVideoTypes } = require("./account-models");
 
@@ -26,15 +26,13 @@ function createPoolDispatch(pool, proxies, modelSettings) {
   const lifetime = new AbortController();
   const discovering = new WeakMap();
   async function dispatch(getAuth, headers, normalized, model, options = {}) {
-    if (!isPoolLogin(await getAuth())) throw Object.assign(
-      new Error("此登录仅用于显示额度；请在 Magpie 启用并授权 AGY 账号池入口"),
-      { status: 403, code: "quota_identity_only" });
+    await requirePoolLogin(getAuth);
     const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal;
     signal.throwIfAborted();
     await pool.waitForModelCapacity(model, signal);
     for (const [id, entry] of pool.entries) {
       if (entry.account.enabled === false || !pool.isAccountHealthy(entry) ||
-          !proxies.boundProxy(id) || entry.modelCatalogChecked) continue;
+          !proxies.boundProxy(id) || entry.modelCatalogChecked || (entry.catalogRetryAt || 0) > pool.now()) continue;
       let job = discovering.get(entry);
       if (!job) {
         const binding = proxies.boundProxy(id);
@@ -42,8 +40,7 @@ function createPoolDispatch(pool, proxies, modelSettings) {
         job = pool.discoverEntryModels(entry, signal).catch(error => {
           if (!signal.aborted && pool.isCurrentEntry(entry)) {
             pool.observeAccountFailure(entry, error, { source: "model_discovery" });
-            entry.modelCatalogChecked = true;
-            entry.supportedModels = null;
+            entry.catalogRetryAt = pool.now() + 5000;
           }
         }).finally(() => { release(); discovering.delete(entry); });
         discovering.set(entry, job);
@@ -52,10 +49,10 @@ function createPoolDispatch(pool, proxies, modelSettings) {
       signal.throwIfAborted();
     }
     const requiredVideo = videoTypes(normalized);
-    const supports = entry => entry.supportedModels?.has(model) && (!options.imagePath || grantedImage(entry))
+    const supports = entry => entry.modelCatalogChecked && entry.supportedModels?.has(model) && (!options.imagePath || grantedImage(entry))
       && (!requiredVideo.length || acceptsVideoTypes(entry.provider.modelInfo?.(model), requiredVideo));
     const grants = [...pool.entries].filter(([id, entry]) => proxies.boundProxy(id) &&
-      entry.account.enabled !== false && pool.isAccountHealthy(entry) && entry.supportedModels?.has(model));
+      entry.account.enabled !== false && pool.isAccountHealthy(entry) && entry.modelCatalogChecked && entry.supportedModels?.has(model));
     const allowedIds = new Set(grants.filter(([, entry]) => supports(entry)).map(([id]) => id));
     if (requiredVideo.length && grants.length && !allowedIds.size) {
       throw Object.assign(new Error("模型当前可用账号不支持此视频输入格式"), { status: 400, code: "unsupported_video_input" });
@@ -67,10 +64,11 @@ function createPoolDispatch(pool, proxies, modelSettings) {
     // Session is an affinity hint, never authorization. A bounded digest avoids
     // storing arbitrary client-supplied identifiers in the persistent pool.
     const routingKey = session ? createHash("sha256").update(session).digest("hex") : "";
-    const opts = { ...options, signal, routingKey, sessionId: session };
+    const { finalize, ...dispatchOptions } = options;
+    const opts = { ...dispatchOptions, signal, routingKey, sessionId: session };
     const lease = await pool.acquireManaged(model, opts, new Set(), { allowedIds });
     if (!lease) throw pool.noAccountError(model);
-    let release;
+    let release, result;
     try {
       signal.throwIfAborted();
       if (modelSettings?.isDisabled(model)) throw Object.assign(new Error("模型已停用"), {
@@ -84,7 +82,7 @@ function createPoolDispatch(pool, proxies, modelSettings) {
         throw Object.assign(new Error("账号状态已变化"), { status: 409, code: "account_changed" });
       }
       release = proxies.holdBinding(entry.account.id, proxies.boundProxy(entry.account.id));
-      return await pool.executeWithPool(model, opts, { admitted: lease,
+      result = await pool.executeWithPool(model, opts, { admitted: lease,
         failureSource: "model_request", invoke: (chosen, sendOptions) => options.imagePath
           ? chosen.provider.generateImage(normalized, { ...sendOptions, singleAttempt: true }).then(validateImageResult)
           : chosen.provider.send(normalized, model, sendOptions) });
@@ -92,8 +90,9 @@ function createPoolDispatch(pool, proxies, modelSettings) {
       release?.();
       lease.release();
     }
+    return finalize ? finalize(result) : result;
   }
-  return { dispatch, close() { lifetime.abort(); } };
+  return { dispatch, signal: lifetime.signal, close() { lifetime.abort(); } };
 }
 
 module.exports = { createPoolDispatch };

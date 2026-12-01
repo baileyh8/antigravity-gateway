@@ -8,7 +8,7 @@
 >
 > **With sincere thanks to LeeFeee and every upstream contributor.** This repository is an independently maintained fork of [LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway), developed around a separated proxy core and standalone management service. Original protocol work, project history, copyright attribution, and the [MIT license](LICENSE) are preserved.
 
-**当前版本：`1.7.1-bailey.53`** · 代理基座与独立后台（Proxy core + separate admin）
+**已发布基线：`1.7.1-bailey.56`** · 代理基座与独立后台（Proxy core + separate admin）
 
 - **代理基座（根目录）**：承担协议转换、直连传输、账号凭据、API 密钥、出口代理、额度调度与请求日志。npm 安装包仅包含基座。
 - **独立管理后台（`manager/`）**：提供静态前端 `/admin/` 和独立 Node 管理 API，通过回环 `/_admin/v1` 访问基座，涵盖看板、账号卡片（完整邮箱、健康/TOS、套餐、启停、额度与重置时间、代理绑定、备注）、用量、日志、模型、密钥和设置（含代理管理）。账号筛选为平铺按钮。安装部署见 [manager/README.md](manager/README.md)。
@@ -44,6 +44,13 @@
 ---
 
 ## 中文
+
+### 开发分支的兼容性变更
+
+- 配置 `AGY_MULTI_KEY=1` 后必须能读取 pepper 和有效的密钥表；初始化失败会在监听前退出。
+- 直连的 Chat、Messages 和 Responses 默认等待上游接受请求再开始 SSE。需要提前心跳的客户端可传 `X-AGY-Defer-Stream-Start: 0`。上游接受后发生的错误由对应协议的流事件返回。
+- 远程媒体使用上传文件 ID、内联数据或公网 URL。对话、辅助快模型和生图分别校验实际执行的模型权限。图片模型权限可单独授予。
+- 账号重新授权保留暂停状态、权重和固定出口。损坏的用量、密钥、模型设置及备注保留原件。用量文件降级前需要按照[恢复说明](#state-recovery)导出。
 
 Magpie 内嵌插件 0.4.0 提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。Hydrogen 可接收视频附件，AGY 生图从 Magpie 的图像模型目录调用。池入口负责调用，真实账号分别展示额度，账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
 
@@ -288,7 +295,7 @@ curl http://127.0.0.1:9897/v1/files \
 ```
 
 - 无法透传请求体 `response_format` 的转发链路可加请求头 `X-AGY-Image-Response-Format: b64_json`（请求体字段优先）。
-- `/v1/files` 返回的 `file_...` 可直接放进 Anthropic `source.file_id`、Chat `file_id`/`input_image`/`input_video` 或 Responses `input_file`/`input_image`/`input_video`；也支持 Data URL、HTTP(S) URL 和本机绝对路径。媒体文件保存在 `~/.antigravity-gateway/media/`，内容接口支持 `GET` 与 `HEAD`。
+- 本机附件先发到 `POST /v1/files`，再用上传时的凭据在 Anthropic、Chat 或 Responses 媒体块中引用返回的 `file_...`。也可直接传 Data URL 或公网 HTTP(S) URL。媒体文件保存在 `~/.antigravity-gateway/media/`，内容接口支持 `GET` 与 `HEAD`。
 - 生图回复同时提供文本回执、Markdown、可访问 URL、本机路径与 `artifacts` 结构化字段。
 - 如果 Agent 无法自行构造视频输入，可使用随包附带的 `skills/antigravity-video-understanding`：
 
@@ -306,7 +313,22 @@ python3 skills/antigravity-video-understanding/scripts/analyze_video.py \
 - 状态与统计落盘位置：
   - `~/.antigravity-gateway/state/account-pool.json`（账号路由哈希、健康状态与亲和计数，不含提示词或凭据）
   - `~/.antigravity-gateway/state/quota.json`（内存额度快照持久化）
-  - `~/.antigravity-gateway/usage/usage-state.json`（用量数字统计）
+  - `~/.antigravity-gateway/usage/usage-state.json`（总账和按日文件索引），`usage/days/`（最近 31 天的小时明细）。备份整个 `usage/` 目录。
+
+<a id="state-recovery"></a>
+
+账号绑定提交期间，`proxies.json` 暂时使用 v2。降级前停止使用同一数据目录的网关或插件，以服务用户在新版安装目录执行 `node src/recover-account-binding.js "$DATA_DIR"`。它取得目录锁，检查账号文件的提交标记，把出口恢复到对应状态后写回旧版可读的 v1。用量账本另按下文导出。
+
+独立网关的 `stats` 读取本地快照，遇到未完成的账号绑定会提示稍后重试。已有进程占用数据目录时，`--models` 和 `--claude-config` 读取最近保存的模型目录；需要立即刷新时，使用正在运行的网关的 `/v1/models?force=1`。
+
+密钥表、模型设置、管理后台备注和用量账本会在保存时保留上一份有效的 `.bak`。遇到损坏文件时，先停止使用该数据目录的进程，归档整个目录并检查文件权限。在安装目录运行以下命令，`FILE` 指向主文件 `api-keys.json`、`models.json`、`notes.json` 或 `usage/usage-state.json`。若恢复的是旧授权策略，先核对其中的密钥状态、白名单和模型禁用项，再重新开放流量。
+
+```sh
+node src/recover-store.js "$FILE" --check
+node src/recover-store.js "$FILE" --restore
+```
+
+校验用量快照时会核对每份按日文件的 SHA-256。恢复和导出的文件沿用原主文件的 POSIX 属主、属组，主文件缺失时沿用备份的归属。恢复会在同目录保留原件并将原件和恢复件的摘要记入 `store-recovery.jsonl`。若按日文件损坏，从完整目录备份恢复。需要回退到只读 v2 账本的旧版本时，在停机期间用新版本执行 `node src/recover-store.js "$FILE" --export-usage-v2 "$NEW_FILE"`，核对导出后用它作为旧版本的 `usage-state.json`。
 
 ### 账号调度、代理与独立后台
 
@@ -320,7 +342,7 @@ python3 skills/antigravity-video-understanding/scripts/analyze_video.py \
 #### 会话亲和与容错
 
 - **亲和窗口与轮换**：按「路由会话 × 账号 × 模型组」计数，固定窗口 **5 小时**（`ANTIGRAVITY_AFFINITY_TTL_SECONDS`），默认连续 **20 次成功模型请求**后重选账号；该组任一有效窗口 ≤ 20% 时缩短为 **5 次**，以先到达者为准。支持显式请求头 `x-client-id`/`x-agent-id`、`x-session-id`/`x-conversation-id`、`x-parent-session-id`、`x-routing-affinity-id`（原始标识仅留本地，上游仅接收不可逆哈希）。
-- **容量 503 与限流保护**：明确的 `MODEL_CAPACITY_EXHAUSTED`（503）按模型冷却。缺少结构化账号限流证据的上游 429 直接返回，保留安全首错和有效退避提示，当前请求停止切入口和换账号。明确的账号限流继续按模型调度。直连 Responses 默认等上游接受后再开启 SSE；旧客户端如需提前开流可传 `X-AGY-Defer-Stream-Start: 0`。
+- **容量 503 与限流保护**：明确的 `MODEL_CAPACITY_EXHAUSTED`（503）按模型冷却。缺少结构化账号限流证据的上游 429 直接返回，保留安全首错和有效退避提示，当前请求停止切入口和换账号。明确的账号限流继续按模型调度。直连 Chat、Messages 和 Responses 默认等上游接受后再开启 SSE；旧客户端如需提前开流可传 `X-AGY-Defer-Stream-Start: 0`。
 - **429 错误证据**（开发中）：Chat SSE 和 Responses 的错误对象用 `error_source` 区分 `upstream` 和 `gateway`。受支持的结构化 code、status、直接 `ErrorInfo.reason` 和有效的原始上游 `Retry-After` 放在 `upstream_*` 字段中。实际剩余冷却使用 `local_cooldown_seconds`；`first_upstream_429` 记录当前请求内同账号、同模型的首个拒绝。收到 `retry_id` 的客户端可在相同请求上用 `X-AGY-Retry-Id` 回传。只有请求仍被该次冷却阻止且归属匹配时，本地 429 才附上首因。
   上游 HTTP 200 流内只给数字 RPC code 8 时，错误体中的 `status` 为网关判定的 429，`upstream_http_status` 为 200，`upstream_code` 为 8。`upstream_status` 仅在上游提供受支持的文本状态时出现。
 - **认证与风控隔离**：认证失效、访问受限或 Google 安全核验会将账号标记异常并暂停派发；重新授权后自动恢复，也可在管理后台执行不消耗 Token 的“重新检测”。
@@ -467,6 +489,8 @@ npm uninstall --global antigravity-gateway
 ---
 
 ## English
+
+On this development branch, explicit multi-key authentication must initialize before the gateway listens. Direct streams preserve pre-acceptance HTTP errors, remote media uses scoped uploads, inline data or public URLs, and execution checks the final model after alias or auxiliary selection. Reauthorization retains account state and the fixed exit. See [state recovery](#state-recovery) before downgrading.
 
 The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Version 0.4.0 uses standard provider APIs without host patches and keeps official Magpie updates. The model catalog exposes supported video inputs and a dedicated AGY image generator. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
 
@@ -680,15 +704,20 @@ curl http://127.0.0.1:9897/v1/files \
 ```
 
 - Relays that cannot forward `response_format` in the body may send `X-AGY-Image-Response-Format: b64_json`.
-- Returned `file_...` IDs work across Anthropic, Chat, and Responses media blocks alongside Data URLs, HTTP(S) URLs, and local paths. Files live in `~/.antigravity-gateway/media/` (`GET` and `HEAD` supported).
+- Upload local attachments to `POST /v1/files` and use the same credential to reference their `file_...` IDs in Anthropic, Chat, or Responses media blocks. Data URLs and public HTTP(S) URLs are also supported. Files live in `~/.antigravity-gateway/media/` and support `GET` and `HEAD`.
 - For agents that cannot construct video inputs natively, use the bundled `skills/antigravity-video-understanding/scripts/analyze_video.py`.
 - **Usage accounting**: Anthropic `input_tokens` excludes cache reads (reported in `cache_read_input_tokens`). OpenAI Chat `prompt_tokens` includes the cached prefix with `prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens`; streaming usage is opt-in via `stream_options.include_usage: true`. Caching remains implicit upstream with real reported token counts.
+- Back up the full `usage/` directory. The v3 manifest points to immutable daily files containing hourly details. The first successful save migrates a v2 ledger and keeps its original bytes in the previous snapshot.
+- To recover an API key, model settings, manager notes or usage file, stop the writer and archive the entire data directory. From the installed package, run `node src/recover-store.js "$FILE" --check` to verify the backup, then `--restore` to restore it. Restored and exported files retain the primary’s POSIX owner and group, using the backup’s ownership when the primary is missing. The command keeps the damaged original and records both digests in `store-recovery.jsonl`. Verify restored key restrictions and disabled models before serving traffic. If a referenced day is damaged, restore the directory backup. Before downgrading, use the current version to export a v2 ledger into a new file with `--export-usage-v2 "$NEW_FILE"`, then install the verified export as the old version's `usage-state.json`.
+
 
 ### Scheduling, proxies & standalone admin
 
+Before downgrading, stop the gateway or plugin using the directory. Run `node src/recover-account-binding.js "$DATA_DIR"` from the newer package as the service user. The command locks the directory and settles any pending binding before restoring the v1 proxy format. For a running daemon, `--models` and `--claude-config` print its last saved model catalog. Query the running gateway at `/v1/models?force=1` for fresh discovery.
+
 - **Quota groups & reserves**: Gemini and Claude/GPT have separate quotas. Any Argon models still in the catalog share Gemini reserves and affinity turn budgets. Legacy Argon balances are excluded from totals. Accounts stop receiving new work for a group when a valid **5h window is ≤ 10%** or **weekly window is ≤ 5%** (`429 quota_reserve_reached` when all accounts hit reserve). Usable headroom `(remaining - reserve) / (1 - reserve)` compares the tighter window first, then the other window, breaking ties by configured weight. Active-account quota summaries refresh every 1 min (15s at ≤ 20% remaining), with ~30 min full refreshes.
 - **Sticky affinity & failure protection**: Affinity tracks `(routing session, account, model group)` over a fixed **5-hour** window (`ANTIGRAVITY_AFFINITY_TTL_SECONDS`) and rebalances after **20 successful model requests** (**5** when any valid window of the group is ≤ 20%), whichever comes first. Explicit `x-client-id`/`x-agent-id`, `x-session-id`/`x-conversation-id`, `x-parent-session-id`, and `x-routing-affinity-id` headers stay local (only irreversible hashes go upstream).
-- **Capacity 503 & deferred stream start**: Explicit `MODEL_CAPACITY_EXHAUSTED` (503) applies a model-scoped cooldown. An upstream 429 without structured account throttling evidence ends the request before endpoint or account failover, preserving safe first-error evidence and valid upstream backoff. Confirmed account throttling retains model-scoped scheduling. Direct Responses defers SSE headers until upstream acceptance by default (`X-AGY-Defer-Stream-Start: 0` restores early streaming).
+- **Capacity 503 & deferred stream start**: Explicit `MODEL_CAPACITY_EXHAUSTED` (503) applies a model-scoped cooldown. An upstream 429 without structured account throttling evidence ends the request before endpoint or account failover, preserving safe first-error evidence and valid upstream backoff. Confirmed account throttling retains model-scoped scheduling. Direct Chat, Messages and Responses defer SSE headers until upstream acceptance by default (`X-AGY-Defer-Stream-Start: 0` restores early streaming).
 - **429 error evidence** (unreleased): Chat SSE and Responses error objects use `error_source` to identify `upstream` or `gateway` refusals. The `upstream_*` fields carry supported structured codes and statuses, a direct `ErrorInfo.reason` when available, and a valid original upstream `Retry-After`. The `local_cooldown_seconds` field carries the remaining pool cooldown. The `first_upstream_429` object describes the first refusal for the same account and model in the current request. Clients can echo a returned `retry_id` in `X-AGY-Retry-Id` on an identical request to recover that evidence when the same cooldown still governs the local refusal.
   If an upstream HTTP 200 stream reports numeric RPC code 8 alone, the error body carries gateway `status: 429`, `upstream_http_status: 200`, and `upstream_code: 8`. The `upstream_status` field appears only when the upstream supplies a supported textual status.
 - **Per-account proxies & standalone admin**: Manage HTTP/HTTPS CONNECT proxies and inline account enable/pause switches in `/admin/accounts/` (see [manager/README.md](manager/README.md)). Bound accounts route chat, images, discovery, OAuth refresh, and quota through the assigned proxy and never fall back to direct access. Bindings live in `proxies.json` (`0600`). Legacy `/dashboard` routes are removed (404); keep loopback `/_admin/v1` blocked on public reverse proxies.

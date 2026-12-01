@@ -846,3 +846,89 @@ test('unspecified exhaustion without upstream timing retains the existing one mi
     error => error.status === 429 && error.retryAfterMs === 60000);
   assert.equal(calls, 1);
 });
+
+test('image selection, native dispatch and usage agree on the granted image model', async t => {
+  const store = tempStore(t);
+  store.save(account('a@example.invalid'));
+  const imageAccount = store.save(account('b@example.invalid'));
+  const model = 'alternate-image';
+  const events = [], sent = [];
+  const pool = new AccountPool({ store, fallbackProvider: {}, usageStore: { recordUpstream: e => events.push(e) },
+    providerFactory: record => ({
+      listModels: async () => [model],
+      imageModelCatalog: () => record.id === imageAccount.id ? [model] : [],
+      generateImage: async request => { sent.push([record.id, request.model]); return { usage: { total_tokens: 7 } }; }
+    }) });
+  await pool.generateImage({ model, prompt: 'fixture' });
+  assert.deepEqual(sent, [[imageAccount.id, model]]);
+  assert.ok(events.every(e => e.accountId === imageAccount.id && e.model === model));
+  assert.equal(events.at(-1).usage.total_tokens, 7);
+  await assert.rejects(pool.generateImage({ model: 'ungranted', prompt: 'fixture' }), { code: 'unsupported_image_model' });
+  assert.equal(sent.length, 1);
+});
+
+test('image 429 without account evidence is returned once and does not cool the account', async t => {
+  const store = tempStore(t);
+  const id = store.save(account('image@example.invalid')).id;
+  let attempts = 0;
+  const pool = new AccountPool({ store, fallbackProvider: {}, providerFactory: () => ({
+    listModels: async () => ['gemini-3.1-flash-image'],
+    generateImage: async () => {
+      if (++attempts === 1) throw Object.assign(new Error('rate limited'), { status: 429, code: 'direct_image_upstream_error', retryAfterMs: 250 });
+      return { usage: {} };
+    }
+  }) });
+  await assert.rejects(pool.generateImage({}), { status: 429, retryAfterMs: 250 });
+  assert.equal(attempts, 1);
+  assert.equal(pool.entries.get(id).modelCooldowns.size, 0);
+  await pool.generateImage({});
+  assert.equal(attempts, 2);
+});
+
+test('local fallback chat and image share the same per-account slots', async t => {
+  const { ExecutionSlots } = require('../src/admission-control');
+  const store = tempStore(t);
+  let finish, started;
+  const active = new Promise(resolve => { started = resolve; });
+  const pending = new Promise(resolve => { finish = resolve; });
+  let imageCalls = 0;
+  const pool = new AccountPool({ store, fallbackProvider: {
+    send: async () => { started(); await pending; return {}; },
+    generateImage: async () => { imageCalls++; return {}; }
+  } });
+  pool.admission = new ExecutionSlots({ limit: 3, accountLimit: 1 });
+  const chat = pool.send({}, 'fixture-chat');
+  await active;
+  const image = pool.generateImage({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pool.admission.active, 1);
+  assert.equal(imageCalls, 0);
+  finish();
+  await Promise.all([chat, image]);
+  assert.equal(imageCalls, 1);
+  assert.equal(pool.admission.active, 0);
+});
+
+test('catalog discovery failure backs off, coalesces retry and preserves known grants', async t => {
+  const store = tempStore(t);
+  const id = store.save(account('catalog@example.invalid')).id;
+  let now = 1000, attempts = 0;
+  const pool = new AccountPool({ store, now: () => now, fallbackProvider: {}, providerFactory: () => ({
+    listModels: async () => { if (++attempts !== 2) throw new Error('fixture unavailable'); return ['granted']; }
+  }) });
+  await pool.ensureModelCatalogs();
+  await pool.ensureModelCatalogs();
+  assert.equal(attempts, 1);
+  now += 6000;
+  await Promise.all([pool.ensureModelCatalogs(), pool.ensureModelCatalogs()]);
+  assert.equal(attempts, 2);
+  await assert.rejects(pool.listModels());
+  const entry = pool.entries.get(id);
+  assert.deepEqual([...entry.supportedModels], ['granted']);
+  entry.provider.modelCatalog = () => null;
+  pool.recordModelCatalog(entry, []);
+  assert.deepEqual([...entry.supportedModels], ['granted']);
+  entry.provider.modelCatalog = () => [];
+  pool.recordModelCatalog(entry, []);
+  assert.equal(entry.supportedModels.size, 0);
+});

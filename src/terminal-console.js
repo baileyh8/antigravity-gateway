@@ -156,7 +156,7 @@ class TerminalConsole {
         this.log('\n正在等待授权完成……');
         this.log('本机浏览器能访问回调地址时会自动继续；如果无法自动返回终端，请复制地址栏中的完整 localhost 回调链接，粘贴到 gateway> 后回车。');
       } });
-      const saved = this.accountStore.save(account);
+      const saved = this.accountStore.save(account, { newGrant: true });
       this.accountPool.reload();
       void this.quotaManager?.refreshAccount?.(saved.id, { force: true, summaryOnly: false }).catch(() => {});
       this.log(`✅ 账号授权成功：${saved.email || saved.id}`);

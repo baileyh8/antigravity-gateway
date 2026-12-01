@@ -75,3 +75,20 @@ test('conversion diagnostics retain captured Hydrogen XHigh numeric thinking lev
     assert.equal(entry.conversion.thinkingLevel, expected);
   }
 });
+
+test('today and its CSV include identical rows from local midnight', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-midnight-'));
+  const midnight = new Date(2026, 10, 1).getTime();
+  const now = midnight + 60 * 60000;
+  const log = new RequestLog({ configDir: dir, now: () => now });
+  t.after(async () => { await log.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
+  for (const [id, at] of [['previous', midnight - 1], ['today', midnight], ['future', now + 1]]) {
+    log.record({ requestId: id, at, status: 200 });
+  }
+  await log.flush();
+  assert.deepEqual(log.query({ days: 1 }).items.map(row => row.id), ['today']);
+  assert.deepEqual(log.query({ days: 2 }).items.map(row => row.id), ['today', 'previous']);
+  const file = path.join(dir, 'today.csv');
+  assert.equal(log.exportCsv({ file, days: 1 }).rows, 1);
+  assert.match(fs.readFileSync(file, 'utf8'), /"today"/);
+});

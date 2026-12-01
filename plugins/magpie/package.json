@@ -9,6 +9,7 @@
     "plugins/magpie/",
     "src/",
     "native/bin/",
+    "native/GO-LICENSE",
     "LICENSE",
     "NOTICE.md",
     "README.md"
@@ -30,7 +31,8 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/baileyh8/antigravity-gateway"
+    "url": "https://github.com/baileyh8/antigravity-gateway",
+    "directory": "plugins/magpie"
   },
   "magpie": {
     "page": {
@@ -56,5 +58,6 @@
         "description": "用于发现 OAuth 配置的 agy 安装路径"
       }
     }
-  }
+  },
+  "homepage": "https://github.com/baileyh8/antigravity-gateway/tree/main/plugins/magpie#readme"
 }

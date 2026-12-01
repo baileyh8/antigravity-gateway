@@ -125,7 +125,8 @@ class OAuthFlow {
     this.active = null;
   }
 
-  async start({ onReady } = {}) {
+  async start({ onReady, signal } = {}) {
+    signal?.throwIfAborted();
     if (this.active) throw new Error('已有账号授权正在进行，请先完成或取消当前授权。');
     const candidates = this.clientCredentials.length ? this.clientCredentials : discoverClientCredentials({ agyPath: this.agyPath });
     // agy currently embeds more than one historical OAuth client. The
@@ -157,10 +158,14 @@ class OAuthFlow {
     timeout.unref?.();
     let submit;
     const manual = new Promise((resolve) => { submit = (value) => resolve(callbackInput(value)); });
+    const abort = () => controller.abort(signal.reason);
+    signal?.addEventListener('abort', abort, { once: true });
     const active = { url, browserOpened, submit, close: callback.close };
     this.active = active;
     onReady?.({ url, browserOpened, submit });
     try {
+      if (signal?.aborted) abort();
+      controller.signal.throwIfAborted();
       const selected = await Promise.race([
         callback.result,
         manual,
@@ -179,6 +184,7 @@ class OAuthFlow {
       );
       return account;
     } finally {
+      signal?.removeEventListener('abort', abort);
       clearTimeout(timeout);
       callback.close();
       if (this.active === active) this.active = null;

@@ -105,11 +105,11 @@ export default function AccountsPage() {
   async function recheck(account: Account) {
     setBusyId(account.id);
     try {
-      await api(`/accounts/${encodeURIComponent(account.id)}/recheck`, {
+      const result = await api<{ unchanged?: boolean }>(`/accounts/${encodeURIComponent(account.id)}/recheck`, {
         method: 'POST',
         body: JSON.stringify({ provider: account.providerType })
       });
-      notify('重检完成');
+      notify(result.unchanged ? '账号健康，已跳过重检' : '账号重检成功');
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : '重检失败', true);
@@ -123,22 +123,24 @@ export default function AccountsPage() {
     if (!list.length) return;
     setBatch({ done: 0, total: list.length });
     const queue = [...list];
+    let succeeded = 0, skipped = 0, failed = 0;
     const worker = async () => {
       while (queue.length) {
         const account = queue.shift();
         if (!account) return;
         try {
-          await api(`/accounts/${encodeURIComponent(account.id)}/recheck`, {
+          const result = await api<{ unchanged?: boolean }>(`/accounts/${encodeURIComponent(account.id)}/recheck`, {
             method: 'POST',
             body: JSON.stringify({ provider: account.providerType })
           });
-        } catch { /* per-account failures are reflected in the refreshed list */ }
+          if (result.unchanged) skipped++; else succeeded++;
+        } catch { failed++; }
         setBatch((current) => current ? { ...current, done: current.done + 1 } : current);
       }
     };
     await Promise.all([worker(), worker()]);
     setBatch(null);
-    notify('批量重检完成');
+    notify(`重检成功 ${succeeded} 个，跳过 ${skipped} 个，失败 ${failed} 个`, failed > 0);
     await load();
   }
 

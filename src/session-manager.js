@@ -336,11 +336,12 @@ class SessionManager {
   bindResponse(id, req, value, payload = {}, output = []) {
     this.cleanup();
     this.deleteResponse(id);
+    if (payload.store === false) return false;
     const entry = { ...value, scope: responseScope(req, payload), at: Date.now() };
     const proofs = output.map(item => responseToolCallProof(item)?.proof).filter(Boolean);
     if (proofs.length) entry.issuedToolCallProofs = proofs;
     const bytes = retainedBytes(entry);
-    if (payload.store === false || bytes > this.maxBytes) return false;
+    if (bytes > this.maxBytes) return false;
     this.responses.set(id, entry);
     this.responseBytes.set(id, bytes); this.bytes += bytes;
     this.cleanup();

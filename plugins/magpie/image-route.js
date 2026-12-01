@@ -2,6 +2,7 @@
 
 const { CAPTURED_IMAGE_MODEL, IMAGE_ASPECT_RATIOS } = require('../../src/image-model-config');
 const { DEFAULT_MEDIA_LIMIT } = require('../../src/multimedia');
+const { readBody } = require('./request-body');
 
 const GENERATE = '/v1/images/generations';
 const EDIT = '/v1/images/edits';
@@ -31,32 +32,12 @@ function requestedRatio(value) {
   throw invalid('unsupported_image_size', '请选择支持的宽高比 ' + IMAGE_ASPECT_RATIOS.join('、'));
 }
 
-async function readBody(request, multipart) {
-  const limit = multipart ? DEFAULT_MEDIA_LIMIT + 1024 * 1024 : 1024 * 1024;
-  const tooLarge = () => invalid('image_request_too_large', '生图请求超过传输上限。', 413);
-  if (Number(request.headers.get('content-length')) > limit) throw tooLarge();
-  let bytes = 0;
-  const stream = request.body?.pipeThrough(new TransformStream({
-    transform(chunk, controller) {
-      bytes += chunk.byteLength;
-      if (bytes > limit) throw tooLarge();
-      controller.enqueue(chunk);
-    },
-  }));
-  const body = new Response(stream, { headers: request.headers });
-  try { return await (multipart ? body.formData() : body.json()); }
-  catch {
-    request.signal.throwIfAborted();
-    if (bytes > limit) throw tooLarge();
-    throw multipart ? invalid('invalid_multipart', '无法读取参考图表单。') : invalid('invalid_json', '无法读取生图请求。');
-  }
-}
-
-async function imageForm(request) {
+async function imageForm(request, { reserveBodyBytes, reserveMediaBytes }) {
   if (!request.headers.get('content-type')?.toLowerCase().startsWith('multipart/form-data')) {
     throw invalid('invalid_multipart', '参考图编辑需要 multipart/form-data。');
   }
-  const form = await readBody(request, true);
+  const form = await readBody(request, { multipart: true, limit: DEFAULT_MEDIA_LIMIT + 1024 * 1024,
+    sizeCode: 'image_request_too_large', invalidCode: 'invalid_multipart', reserveBytes: reserveBodyBytes });
   const images = [];
   const fields = Object.create(null);
   let bytes = 0;
@@ -71,6 +52,7 @@ async function imageForm(request) {
     if (images.length >= 3) throw invalid('too_many_reference_images', '参考图最多 3 张。');
     bytes += value.size;
     if (bytes > DEFAULT_MEDIA_LIMIT) throw invalid('media_total_too_large', '参考图总量超过传输上限。', 413);
+    reserveMediaBytes?.(value.size);
     const raw = Buffer.from(await value.arrayBuffer());
     if (imageType(raw) !== value.type) throw invalid('invalid_image_reference', '参考图内容与声明的图片格式不符。');
     images.push({ mimeType: value.type, data: raw.toString('base64') });
@@ -79,11 +61,12 @@ async function imageForm(request) {
   return { fields, images };
 }
 
-async function readImageRequest(request, path) {
+async function readImageRequest(request, path, reservations = {}) {
   let fields, images = [];
-  if (path === EDIT) ({ fields, images } = await imageForm(request));
+  if (path === EDIT) ({ fields, images } = await imageForm(request, reservations));
   else {
-    fields = await readBody(request, false);
+    fields = await readBody(request, { limit: 1024 * 1024, sizeCode: 'image_request_too_large',
+      invalidCode: 'invalid_json', reserveBytes: reservations.reserveBodyBytes });
   }
   if (fields?.model !== CAPTURED_IMAGE_MODEL) throw invalid('unsupported_image_model', '请选择 AGY 已开放的生图模型。');
   if (typeof fields.prompt !== 'string' || !fields.prompt.trim()) throw invalid('image_prompt_missing', '生图请求缺少 prompt。');

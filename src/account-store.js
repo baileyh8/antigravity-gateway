@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { AccountStoragePermissions } = require('./account-storage-permissions');
+const sourceName = Symbol('sourceName');
 
 function firstString(...values) {
   for (const value of values) if (typeof value === 'string' && value.trim()) return value.trim();
@@ -49,6 +50,7 @@ function normalizeAccount(raw) {
   const now = new Date().toISOString();
   return {
     id: accountId(raw),
+    ...(raw.bindingRevision ? { bindingRevision: String(raw.bindingRevision) } : {}),
     grantGeneration: firstString(raw.grantGeneration),
     providerType: firstString(raw.providerType, raw.provider_type) || 'cloudcode',
     accountType: firstString(raw.accountType, raw.account_type) || 'antigravity',
@@ -83,13 +85,16 @@ function normalizeAccount(raw) {
 
 function safeName(account) {
   const email = String(account.email || '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-  return `${email || account.id}.json`;
+  const name = email || String(account.id);
+  if (!name || /[\\/\0]/.test(name)) throw new Error('账号文件名无效。');
+  return `${name}.json`;
 }
 
 class AccountStore {
-  constructor({ configDir, fsImpl = fs, directoryName = 'accounts', platform = process.platform, permissions } = {}) {
+  constructor({ configDir, fsImpl = fs, directoryName = 'accounts', platform = process.platform, permissions, readOnly = false } = {}) {
     if (!configDir) throw new Error('AccountStore requires configDir');
     this.fs = fsImpl;
+    this.readOnly = readOnly;
     if (!/^[a-z0-9][a-z0-9._-]*$/i.test(directoryName)) throw new Error('AccountStore directoryName is invalid');
     this.directory = path.join(configDir, directoryName);
     this.permissions = permissions || new AccountStoragePermissions({ fsImpl, platform });
@@ -101,17 +106,29 @@ class AccountStore {
   }
 
   list() {
-    this.ensureDirectory();
+    if (this.readOnly) {
+      try {
+        if (!this.fs.lstatSync(this.directory).isDirectory()) throw Error('账号凭据目录无效。');
+      } catch (error) {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      }
+    } else this.ensureDirectory();
     const accounts = [];
     for (const name of this.fs.readdirSync(this.directory)) {
       if (!name.endsWith('.json')) continue;
       const file = path.join(this.directory, name);
       // Permission failures must be visible instead of silently accepting a
       // credential file whose privacy cannot be established.
-      this.permissions.file(file);
+      if (this.readOnly) {
+        if (!this.fs.lstatSync(file).isFile()) throw Error('账号凭据必须是普通文件。');
+      } else this.permissions.file(file);
       try {
         const account = normalizeAccount(JSON.parse(this.fs.readFileSync(file, 'utf8')));
-        if (account) accounts.push(account);
+        if (account) {
+          Object.defineProperty(account, sourceName, { value: name });
+          accounts.push(account);
+        }
       } catch {
         // One broken account file must not prevent other accounts from loading.
       }
@@ -119,12 +136,38 @@ class AccountStore {
     return accounts.sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
   }
 
-  save(value, { newGrant = false, expectedGrant = '' } = {}) {
+  attachProxyManager(manager) {
+    this.proxies = manager;
+    manager.recoverBinding(this);
+  }
+
+  hasBindingRevision(name, revision) {
+    if (path.basename(name) !== name || !name.endsWith('.json') || !revision) throw Error('账号绑定恢复记录无效。');
+    const target = path.join(this.directory, name);
+    let committed;
+    try {
+      this.permissions.file(target);
+      committed = JSON.parse(this.fs.readFileSync(target, 'utf8')).bindingRevision === revision;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      committed = false;
+    }
+    this.fs.rmSync(`${target}.${revision}.tmp`, { force: true });
+    return committed;
+  }
+
+  save(value, { newGrant = false, expectedGrant = '', proxyId } = {}) {
+    if (this.readOnly) throw Error('只读账号快照无法保存。');
+    this.proxies?.recoverBinding(this);
     let account = normalizeAccount({ ...value, updatedAt: new Date().toISOString() });
     if (!account) throw new Error('账号凭据缺少 access token 和 refresh token。');
-    const existing = this.list().find(current => current.id === account.id
+    const matches = this.list().filter(current => current.id === account.id
       || (account.subjectId && current.subjectId === account.subjectId)
       || (account.email && current.email.toLowerCase() === account.email.toLowerCase()));
+    const existing = matches[0];
+    if (matches.some(other => other.id !== existing.id)) {
+      throw Object.assign(new Error('账号 ID、邮箱或用户标识指向不同的账号。'), { status: 409, code: 'account_identity_conflict' });
+    }
     if (expectedGrant && (!existing || accountGrantGeneration(existing) !== expectedGrant)) return null;
     const sameCredentials = existing && credentialFingerprint(existing) === credentialFingerprint(account);
     // Normal refresh uses the CAS path. Any other credential replacement,
@@ -132,9 +175,32 @@ class AccountStore {
     // a fresh generation that old asynchronous work cannot modify.
     account.grantGeneration = existing && !newGrant && (expectedGrant || sameCredentials)
       ? accountGrantGeneration(existing) : crypto.randomUUID();
-    if (existing) { account.id = existing.id; account.createdAt = existing.createdAt; }
-    const target = path.join(this.directory, safeName(account));
-    const temporary = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    if (existing) {
+      account.id = existing.id;
+      account.createdAt = existing.createdAt;
+      if (newGrant) {
+        account.enabled = existing.enabled;
+        account.weight = existing.weight;
+      }
+    }
+    delete account.bindingRevision;
+    if (existing?.bindingRevision) account.bindingRevision = existing.bindingRevision;
+    // Keep an existing record at its original path across an email change.
+    let name = existing?.[sourceName] || safeName(account);
+    if (!existing && this.fs.existsSync(path.join(this.directory, name))) {
+      name = `account-${crypto.createHash('sha256').update(String(account.id)).digest('hex')}.json`;
+      if (this.fs.existsSync(path.join(this.directory, name))) throw Error('账号存储文件冲突，未写入。');
+    }
+    if (proxyId !== undefined) {
+      if (!this.proxies) throw Error('账号出口管理未初始化。');
+      return this.proxies.commitBinding(this, account, name, proxyId, (revision) => this.writeAccount(account, name, revision));
+    }
+    return this.writeAccount(account, name);
+  }
+
+  writeAccount(account, name, revision) {
+    const target = path.join(this.directory, name);
+    const temporary = `${target}.${revision || crypto.randomUUID()}.tmp`;
     try {
       this.fs.writeFileSync(temporary, `${JSON.stringify(account, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
       this.permissions.file(temporary);
@@ -172,13 +238,15 @@ class AccountStore {
     return this.save({ ...current, ...tokens }, { expectedGrant: generation });
   }
 
-  update(id, updates) {
+  update(id, updates, options) {
     const current = this.list().find((account) => account.id === id);
     if (!current) throw new Error(`找不到账号: ${id}`);
-    return this.save({ ...current, ...updates, id: current.id, createdAt: current.createdAt });
+    return this.save({ ...current, ...updates, id: current.id, createdAt: current.createdAt }, options);
   }
 
   delete(id) {
+    if (this.readOnly) throw Error('只读账号快照无法删除。');
+    this.proxies?.recoverBinding(this);
     this.ensureDirectory();
     let removed = null;
     for (const name of this.fs.readdirSync(this.directory)) {

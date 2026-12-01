@@ -19,9 +19,9 @@ function statusBadge(status: number) {
   return <span className="badge">{status || '—'}</span>;
 }
 
-function timeOf(value: string | number) {
+function timeOf(value: string | number, timeZone?: string) {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false });
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false, timeZone });
 }
 
 function formatToolViews(views?: NonNullable<RequestLogEntry['conversion']>['toolViews']) {
@@ -209,7 +209,7 @@ export default function LogsPage() {
               <tbody>
                 {(items as RequestLogEntry[]).map((row) => (
                   <tr key={row.id} onClick={() => setDetail(row)} style={{ cursor: 'pointer' }}>
-                    <td className="muted">{timeOf(row.ts)}</td><td>{row.keyName || row.key || '—'}</td><td>{row.model || '—'}</td><td className="muted">{row.accountLabel || '—'}</td><td>{statusBadge(row.status)}</td><td className="num">{row.latencyMs}ms</td><td className="num"><CompactNumber value={row.total} /></td><td className="muted">{row.ip || '—'}</td>
+                    <td className="muted">{timeOf(row.ts, data?.timezone)}</td><td>{row.keyName || row.key || '—'}</td><td>{row.model || '—'}</td><td className="muted">{row.accountLabel || '—'}</td><td>{statusBadge(row.status)}</td><td className="num">{row.latencyMs}ms</td><td className="num"><CompactNumber value={row.total} /></td><td className="muted">{row.ip || '—'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -219,7 +219,7 @@ export default function LogsPage() {
               <tbody>
                 {(items as DiagnosticEntry[]).map((row, index) => (
                   <tr key={`${row.at}-${index}`}>
-                    <td className="muted">{timeOf(row.at)}</td><td>{row.event}</td><td className="muted">{String(row.accountLabel || '—')}</td><td>{row.errorCode ? <span className="badge red">{String(row.errorCode)}</span> : <span className="badge green">ok</span>}</td><td className="num">{row.durationMs ? `${row.durationMs}ms` : '—'}</td><td className="muted tiny">{String(row.message || row.reason || row.category || '')}</td>
+                    <td className="muted">{timeOf(row.at, data?.timezone)}</td><td>{row.event}</td><td className="muted">{String(row.accountLabel || '—')}</td><td>{row.errorCode ? <span className="badge red">{String(row.errorCode)}</span> : <span className="badge green">ok</span>}</td><td className="num">{row.durationMs ? `${row.durationMs}ms` : '—'}</td><td className="muted tiny">{String(row.message || row.reason || row.category || '')}</td>
                   </tr>
                 ))}
               </tbody>
@@ -229,7 +229,7 @@ export default function LogsPage() {
               <tbody>
                 {(items as AuditEntry[]).map((row, index) => (
                   <tr key={`${row.ts}-${index}`}>
-                    <td className="muted">{timeOf(row.ts)}</td><td>{row.actor}</td><td>{row.action}</td><td className="muted">{row.target || '—'}</td><td>{row.result === 'ok' ? <span className="badge green">ok</span> : row.result === 'pending' ? <span className="badge amber">pending</span> : <span className="badge red">{row.result}</span>}</td><td className="muted">{row.ip}</td><td className="num">{row.durationMs ? `${row.durationMs}ms` : '—'}</td>
+                    <td className="muted">{timeOf(row.ts, data?.timezone)}</td><td>{row.actor}</td><td>{row.action}</td><td className="muted">{row.target || '—'}</td><td>{row.result === 'ok' ? <span className="badge green">ok</span> : row.result === 'pending' ? <span className="badge amber">pending</span> : <span className="badge red">{row.result}</span>}</td><td className="muted">{row.ip}</td><td className="num">{row.durationMs ? `${row.durationMs}ms` : '—'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -239,10 +239,10 @@ export default function LogsPage() {
         )}
       </div>
       <div className="footer">
-        <span>请求日志保留 30 天 · 导出最多扫描最近 20,000 条 · 实时尾随每 5 秒更新</span>
+        <span>{data?.timezone && `统计时区 ${data.timezone} · `}请求日志保留 30 天 · 导出最多扫描最近 20,000 条 · 实时尾随每 5 秒更新</span>
         <span className="flex" style={{ gap: 8 }}>
           <button className="btn ghost small" type="button" disabled={page <= 1} onClick={() => setPage((value) => Math.max(1, value - 1))}>上一页</button>
-          <span>第 {data?.page || page} 页 · 共 {data?.total || 0} 条</span>
+          <span>第 {data?.page || page} 页 · {data?.truncated ? '至少' : '共'} {data?.total || 0} 条</span>
           <button className="btn ghost small" type="button" disabled={!data?.hasMore} onClick={() => { setFollowing(false); setPage((value) => value + 1); }}>下一页</button>
         </span>
       </div>

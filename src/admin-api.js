@@ -257,24 +257,30 @@ function oauthProvider(value) {
 }
 
 function queryNumber(value, fallback, min, max) {
+  if (value == null || value === '') return fallback;
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(number)));
 }
 
 function readDiagnostics({ files, days, event, account, page, size, now = Date.now() }) {
-  const cutoff = now - Math.max(1, Math.min(90, days)) * 86400_000;
+  const startDate = new Date(now);
+  startDate.setHours(0, 0, 0, 0);
+  startDate.setDate(startDate.getDate() + 1 - Math.max(1, Math.min(90, days)));
+  const cutoff = startDate.getTime();
+  let bytesTruncated = false;
   const rows = [];
   let scanned = 0;
   for (const file of files.filter(Boolean)) {
     if (!fs.existsSync(file)) continue;
+    bytesTruncated ||= fs.statSync(file).size > 4 * 1024 * 1024;
     for (const line of reverseLines(file, 4 * 1024 * 1024)) {
       if (++scanned > 20000) break;
       if (!line) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       const at = Date.parse(row.at);
-      if (!Number.isFinite(at) || at < cutoff) continue;
+      if (!Number.isFinite(at) || at < cutoff || at > now) continue;
       if (event && !String(row.event || '').toLowerCase().includes(String(event).toLowerCase())) continue;
       if (account && !String(row.account || row.accountId || '').toLowerCase().includes(String(account).toLowerCase())) continue;
       rows.push(row);
@@ -282,7 +288,8 @@ function readDiagnostics({ files, days, event, account, page, size, now = Date.n
   }
   rows.sort((left, right) => Date.parse(right.at) - Date.parse(left.at));
   const start = (page - 1) * size;
-  return { items: rows.slice(start, start + size), total: rows.length, page, size, hasMore: start + size < rows.length };
+  return { from: startDate.toISOString(), to: new Date(now).toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    items: rows.slice(start, start + size), total: rows.length, page, size, truncated: bytesTruncated || scanned > 20000, hasMore: start + size < rows.length };
 }
 
 function usageSummary(deps, { days = 7, groupBy = 'model', grain = 'day', now = Date.now() } = {}) {
@@ -362,7 +369,7 @@ function usageSummary(deps, { days = 7, groupBy = 'model', grain = 'day', now = 
   return {
     grain, strideHours: grain === 'hour' ? stride : null, series,
     groupBy, days, from: start.toISOString(), to: new Date(now).toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    totals, items: list, trend: [...trendMap.values()],
+    totals, items: list, trend: [...trendMap.values()], persistence: summary.persistence,
     requestBasis: groupBy === 'key' ? 'client' : 'upstream',
     note: '总请求为客户端请求；模型/账号明细为上游调用（含重试）。密钥从启用后累计，重置/删除后历史显示未归属；密钥仅按日统计；分项与延迟从升级后采集，历史缺失显示 —，延迟附样本数。'
   };
@@ -643,17 +650,19 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
       sendJson(res, 200, { ok: true, data: { snapshot } });
       return;
     }
-    const accountMatch = route.match(/^\/_admin\/v1\/accounts\/([^/]+)$/);
+    const accountMatch = route.match(/^\/_admin\/v1\/accounts\/([^/]+)(\/settings)?$/);
     if (accountMatch) {
       const accountId = decodeURIComponent(accountMatch[1]);
       if (req.method === 'PATCH') {
         const body = await readJson(req);
         const pool = poolFor(deps, accountId, String(body.provider || ''));
-        const result = pool.updateAccount(accountId, { enabled: body.enabled, weight: body.weight });
+        const patch = { enabled: body.enabled, weight: body.weight };
+        if (Object.hasOwn(body, 'proxyId')) patch.proxyId = body.proxyId;
+        const result = pool.updateAccount(accountId, patch);
         sendJson(res, 200, { ok: true, data: result });
         return;
       }
-      if (req.method === 'DELETE') {
+      if (!accountMatch[2] && req.method === 'DELETE') {
         const pool = poolFor(deps, accountId, queryProvider(requestUrl));
         const result = pool.removeAccount(accountId);
         sendJson(res, 200, { ok: true, data: result });
