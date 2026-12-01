@@ -8,7 +8,7 @@
 >
 > **With sincere thanks to LeeFeee and every upstream contributor.** This repository is an independently maintained fork of [LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway), developed around a separated proxy core and standalone management service. Original protocol work, project history, copyright attribution, and the [MIT license](LICENSE) are preserved.
 
-**已发布基线：`1.7.1-bailey.56`** · 代理基座与独立后台（Proxy core + separate admin）
+**当前版本 `1.7.1-bailey.57`** · 代理基座与独立后台（Proxy core + separate admin）
 
 - **代理基座（根目录）**：承担协议转换、直连传输、账号凭据、API 密钥、出口代理、额度调度与请求日志。npm 安装包仅包含基座。
 - **独立管理后台（`manager/`）**：提供静态前端 `/admin/` 和独立 Node 管理 API，通过回环 `/_admin/v1` 访问基座，涵盖看板、账号卡片（完整邮箱、健康/TOS、套餐、启停、额度与重置时间、代理绑定、备注）、用量、日志、模型、密钥和设置（含代理管理）。账号筛选为平铺按钮。安装部署见 [manager/README.md](manager/README.md)。
@@ -45,14 +45,14 @@
 
 ## 中文
 
-### 开发分支的兼容性变更
+### 本版兼容性变更
 
 - 配置 `AGY_MULTI_KEY=1` 后必须能读取 pepper 和有效的密钥表；初始化失败会在监听前退出。
 - 直连的 Chat、Messages 和 Responses 默认等待上游接受请求再开始 SSE。需要提前心跳的客户端可传 `X-AGY-Defer-Stream-Start: 0`。上游接受后发生的错误由对应协议的流事件返回。
 - 远程媒体使用上传文件 ID、内联数据或公网 URL。对话、辅助快模型和生图分别校验实际执行的模型权限。图片模型权限可单独授予。
 - 账号重新授权保留暂停状态、权重和固定出口。损坏的用量、密钥、模型设置及备注保留原件。用量文件降级前需要按照[恢复说明](#state-recovery)导出。
 
-Magpie 内嵌插件 0.4.0 提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。Hydrogen 可接收视频附件，AGY 生图从 Magpie 的图像模型目录调用。池入口负责调用，真实账号分别展示额度，账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
+Magpie 内嵌插件 0.4.1 提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。Hydrogen 可接收视频附件，AGY 生图从 Magpie 的图像模型目录调用。池入口负责调用，真实账号分别展示额度，账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
 
 ### 简介与核心能力
 
@@ -490,9 +490,9 @@ npm uninstall --global antigravity-gateway
 
 ## English
 
-On this development branch, explicit multi-key authentication must initialize before the gateway listens. Direct streams preserve pre-acceptance HTTP errors, remote media uses scoped uploads, inline data or public URLs, and execution checks the final model after alias or auxiliary selection. Reauthorization retains account state and the fixed exit. See [state recovery](#state-recovery) before downgrading.
+In this release, explicit multi-key authentication must initialize before the gateway listens. Direct streams preserve pre-acceptance HTTP errors, remote media uses scoped uploads, inline data or public URLs, and execution checks the final model after alias or auxiliary selection. Reauthorization retains account state and the fixed exit. See [state recovery](#state-recovery) before downgrading.
 
-The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Version 0.4.0 uses standard provider APIs without host patches and keeps official Magpie updates. The model catalog exposes supported video inputs and a dedicated AGY image generator. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
+The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Version 0.4.1 uses standard provider APIs without host patches and keeps official Magpie updates. The model catalog exposes supported video inputs and a dedicated AGY image generator. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
 
 ### Overview & key capabilities
 

@@ -56,3 +56,9 @@ python3 plugins/magpie/tests/run.py /absolute/path/to/official-magpie
 ```sh
 python3 plugins/magpie/tests/native_media.py /absolute/path/to/magpie
 ```
+
+## 0.4.1 发布前验收
+
+在官方 Magpie 0.1.5231 与本机 0.1.5159 补丁宿主分别从候选 npm 包冷安装，完成池身份登录，重启后管理页可用。用候选包内的生产模块和合成上游验证了 43 次调度回环，覆盖固定出口、额度保护和签名工具回执。两组宿主组合各完成 12 次视频和生图回环。维护仓库的 Linux Node 20/24、管理后台和发行包 CI 均已通过。[修复 PR](https://github.com/baileyh8/antigravity-gateway/pull/67)
+
+Cold-install checks on both Magpie hosts used isolated data. Routing and media tests used synthetic upstreams. The preceding 0.4.0 section records the earlier live media results.
