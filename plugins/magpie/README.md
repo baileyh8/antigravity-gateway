@@ -1,8 +1,14 @@
 # AGY for Magpie
 
-AGY 的第二种安装方式。插件在 Magpie 的 Bun 宿主中直接运行 AGY 核心，复用网关现有的 Google OAuth、原生传输和完整账号池。调用直接到 Google，无需另部署 AGY 网关或填写网关 Key。
+通过 `magpie-agy-embedded`，可以把 AGY 账号池直接装进 Magpie。供应商 ID 为 `agyembedded`。管理员可以为每个账号绑定固定代理出口、查看剩余额度和实际用量，也可以随时暂停账号参与调度。
 
 本项目基于 **[LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway)** 的分支方向发展。感谢 LeeFeee 的原始实现和持续维护；原作者的 MIT 版权与许可随包保留。
+
+## 与其他 Antigravity 插件的区别
+
+社区的 `agy-cli` 通过官方 CLI 的 ACP 接口执行请求，`agy-tui` 通过官方 CLI 的交互界面执行。本插件新登录时从已安装的官方 `agy` 读取登录配置，用户在浏览器完成 Google OAuth 授权。模型请求由 Magpie 内的插件直接发往 Google 的 Antigravity Code Assist 后端（`cloudcode-pa.googleapis.com` 或 `daily-cloudcode-pa.googleapis.com`）。同一 Google 账号通过这三种插件调用模型，消耗的是同一份 Antigravity 额度。
+
+Magpie 社区已停止向新用户提供其先前的直连插件，原因是 Google 曾停用通过这类方式访问 Code Assist 的账号。本插件也使用直连方式，选择前请考虑账号停用风险。[社区原插件说明](https://github.com/magpie-community/plugins/tree/main/packages/antigravity#readme)
 
 ## 管理界面与媒体模型
 
@@ -81,6 +87,12 @@ node scripts/build-magpie-plugin.js /absolute/path/to/new-staging-directory
 ```
 
 ## English
+
+### How this provider accesses Antigravity
+
+The community `agy-cli` plugin sends requests through the official CLI’s ACP interface. The `agy-tui` plugin uses the CLI’s interactive session. For a new sign-in, `magpie-agy-embedded` reads login configuration from the installed official `agy` and opens Google OAuth in the browser. Its Magpie provider, `agyembedded`, then sends model requests directly to Google’s Antigravity Code Assist backend (`cloudcode-pa.googleapis.com` or `daily-cloudcode-pa.googleapis.com`). Operators can bind each account to a fixed proxy, check its remaining quota and actual usage, and pause it in the shared pool. All three plugins consume the same Antigravity quota when used with the same Google account.
+
+Magpie’s community withdrew its earlier direct provider for new users after Google suspended accounts using that access method. This plugin also connects directly, so account suspension is a risk to consider before installation. [Community withdrawal notice](https://github.com/magpie-community/plugins/tree/main/packages/antigravity#readme)
 
 AGY 0.4.0 is an embedded Magpie provider: Google grants, fixed exits, discovery, quota-aware admission and generation run inside its Bun host. No separately deployed AGY gateway is required. It uses standard provider APIs, without a required host patch or a custom updater. Keep Magpie's normal automatic updates. Bun 1.3+ is required; native helpers and production dependencies ship with the plugin. New OAuth sign-ins discover login metadata from an installed official `agy` binary or the `agyPath` option.
 
