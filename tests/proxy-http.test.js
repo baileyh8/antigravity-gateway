@@ -26,6 +26,16 @@ test('admin API manages proxies and account bindings with credentials redacted a
   assert.equal((await call('/_admin/v1/proxies',{},'POST',{origin:'https://evil.example'})).status,403);
   let r=await call('/_admin/v1/proxies',{id:'test',name:'US',url:'http://user:secret@localhost:9001'});assert.equal(r.status,200);assert(!(await r.text()).includes('secret'));
   r=await call('/_admin/v1/accounts/'+account.id+'/proxy',{proxyId:'test'},'PUT');assert.equal(r.status,200);
+  const settings='/_admin/v1/accounts/'+account.id+'/settings';
+  assert.equal((await call(settings,{enabled:false,weight:8,proxyId:'missing'},'PATCH')).status,404);
+  const store=new AccountStore({configDir:directory});
+  assert.equal(store.list()[0].enabled,true);
+  assert.equal(store.list()[0].weight,1);
+  assert.equal((await call(settings,{enabled:false,weight:8,proxyId:null},'PATCH')).status,200);
+  assert.equal(store.list()[0].enabled,false);
+  assert.equal(store.list()[0].weight,8);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(directory,'proxies.json'))).bindings[account.id],undefined);
+  assert.equal((await call(settings,{enabled:true,weight:1,proxyId:'test'},'PATCH')).status,200);
   r=await call('/_admin/v1/proxies',undefined,'GET');let d=await r.json();assert.equal(d.data.bindings[account.id],'test');assert(!JSON.stringify(d).includes('secret@'));
   assert.equal((await call('/_admin/v1/proxies/test',undefined,'DELETE')).status,409);
   assert.equal((await call('/_admin/v1/accounts/missing/proxy',{proxyId:'test'},'PUT')).status,404);

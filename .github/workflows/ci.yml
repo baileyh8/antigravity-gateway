@@ -42,3 +42,29 @@ jobs:
       - run: npm run manager:check
       - run: npm run manager:test
       - run: npm run manager:build
+
+  release-artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/go.mod
+          cache: false
+      - run: go test -count=1 ./...
+        working-directory: native
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify packed plugin and start its management page from a clean installation
+        run: |
+          node scripts/build-magpie-plugin.js "$RUNNER_TEMP/stage"
+          cd "$RUNNER_TEMP/stage"
+          npm pack --pack-destination "$RUNNER_TEMP" --silent
+          mkdir "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          npm install --offline --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/magpie-agy-embedded-*.tgz
+          node "$GITHUB_WORKSPACE/scripts/verify-native-package.js" node_modules/magpie-agy-embedded
+          bun "$GITHUB_WORKSPACE/scripts/smoke-installed-magpie.mjs"

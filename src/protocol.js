@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { GatewayError } = require('./gateway-error');
 const { isDeepStrictEqual } = require('node:util');
 const { deliveryText, imageArtifact, imageArtifacts } = require('./artifacts');
 const { mediaPartFromBlock, mediaParts } = require('./multimedia');
@@ -11,15 +12,6 @@ const { anthropicSystemBlockEvidence } = require('./client-identity');
 const { IMAGE_TOOL_NAME: NATIVE_IMAGE_TOOL_NAME, IMAGE_SERVICE_INSTRUCTIONS: NATIVE_IMAGE_TOOL_INSTRUCTION,
   createNativeImageTool } = require('./agy-model-service-tools');
 
-class GatewayError extends Error {
-  constructor(message, { code = 'gateway_error', status = 500, details } = {}) {
-    super(message);
-    this.name = 'GatewayError';
-    this.code = code;
-    this.status = status;
-    this.details = details;
-  }
-}
 
 function compactJson(value) {
   try { return JSON.stringify(value); } catch { return 'null'; }

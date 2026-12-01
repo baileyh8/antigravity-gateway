@@ -227,7 +227,7 @@ export type AuditEntry = {
   detail: string;
 };
 
-export type LogPage<T> = { items: T[]; total: number; page: number; size: number; hasMore: boolean };
+export type LogPage<T> = { from?: string; to?: string; timezone?: string; truncated?: boolean; items: T[]; total: number; page: number; size: number; hasMore: boolean };
 
 export type ModelEntry = {
   defaultTemperature?: number | null;

@@ -159,8 +159,7 @@ async function startManagement(runtime, { port = 19879 } = {}) {
           (p) => p.id === body.proxyId,
         );
         if (!proxy) throw new Error("请指定已有出口 ID");
-        const saved = runtime.store.save(body.account, { newGrant: true });
-        runtime.proxies.bind(saved.id, proxy.id);
+        const saved = runtime.store.save(body.account, { newGrant: true, proxyId: proxy.id });
         runtime.pool.reload();
         res
           .writeHead(200, { "Content-Type": "application/json" })
@@ -232,9 +231,9 @@ async function startManagement(runtime, { port = 19879 } = {}) {
         requestUrl: url,
         deps,
       });
-    } catch {
+    } catch (error) {
       if (!res.headersSent)
-        res.writeHead(400, { "Content-Type": "application/json" });
+        res.writeHead(error.status || 400, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
           ok: false,

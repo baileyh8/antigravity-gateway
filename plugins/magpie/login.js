@@ -1,5 +1,4 @@
 "use strict";
-const crypto = require("node:crypto");
 const { OAuthFlow } = require("../../src/oauth-flow");
 const { poolLogin } = require("./pool-identity");
 
@@ -10,7 +9,7 @@ function loginReference(account) {
     metadata: { email: account.email, routingId: account.id, kind: "quota" },
   };
 }
-function loginMethods(getRuntime, options = {}) {
+function loginMethods(getRuntime, options = {}, createFlow = (settings) => new OAuthFlow(settings)) {
   return [
     {
       type: "oauth",
@@ -24,39 +23,34 @@ function loginMethods(getRuntime, options = {}) {
       ],
       async authorize({ proxyId } = {}, { signal } = {}) {
         const runtime = await getRuntime();
+        signal?.throwIfAborted();
         const proxy = runtime.proxies.state.proxies.find(
           (row) => row.id === proxyId,
         );
         if (!proxy) throw new Error("请在 AGY 页面创建出口，再输入出口 ID");
-        const temporaryId = "oauth-" + crypto.randomUUID();
-        runtime.proxies.bind(temporaryId, proxyId);
-        const release = runtime.proxies.holdBinding(temporaryId, proxy);
-        const flow = new OAuthFlow({
+        const release = runtime.proxies.holdProxy(proxy);
+        const controller = new AbortController();
+        const flow = createFlow({
           agyPath: options.agyPath || "",
-          fetchImpl: runtime.proxies.accountFetch(
-            temporaryId,
-            runtime.fetchImpl,
-          ),
+          fetchImpl: (url, init) => runtime.proxies.via(proxy, url, init, runtime.fetchImpl),
           openBrowserImpl: async () => false,
         });
         let ready;
         const waiting = new Promise((resolve) => {
           ready = resolve;
         });
-        const abort = () =>
-          flow.active?.submit("http://localhost/?error=cancelled");
+        const abort = () => controller.abort();
         signal?.addEventListener("abort", abort, { once: true });
         const done = flow
           .start({
+            signal: controller.signal,
             onReady: ({ url }) => {
               ready(url);
-              if (signal?.aborted) abort();
             },
           })
           .then((account) => {
-            signal?.throwIfAborted();
-            const saved = runtime.store.save(account, { newGrant: true });
-            runtime.proxies.bind(saved.id, proxyId);
+            controller.signal.throwIfAborted();
+            const saved = runtime.store.save(account, { newGrant: true, proxyId });
             runtime.pool.reload();
             void runtime.quota.refreshAccount(saved.id).catch(() => {});
             return loginReference(saved);
@@ -64,7 +58,6 @@ function loginMethods(getRuntime, options = {}) {
           .finally(() => {
             signal?.removeEventListener("abort", abort);
             release();
-            runtime.proxies.bind(temporaryId, null);
           });
         done.catch((error) => ready({ error }));
         const url = await waiting;
@@ -74,17 +67,18 @@ function loginMethods(getRuntime, options = {}) {
           method: "code",
           instructions: "完成 Google 授权后，粘贴回调地址或授权码。",
           async callback(code, { signal: callbackSignal } = {}) {
-            callbackSignal?.throwIfAborted();
+            if (callbackSignal?.aborted) {
+              abort();
+              callbackSignal.throwIfAborted();
+            }
             if (code) flow.submit(code);
-            const cancel = () =>
-              flow.active?.submit("http://localhost/?error=cancelled");
-            callbackSignal?.addEventListener("abort", cancel, { once: true });
+            callbackSignal?.addEventListener("abort", abort, { once: true });
             try {
               const result = await done;
               callbackSignal?.throwIfAborted();
               return result;
             } finally {
-              callbackSignal?.removeEventListener("abort", cancel);
+              callbackSignal?.removeEventListener("abort", abort);
             }
           },
         };

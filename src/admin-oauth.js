@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 
 const { maskEmail } = require('./account-format');
+const { nativeCloudCodeFetch } = require('./agy-native-transport');
 
 const FLOW_TTL_MS = 10 * 60_000;
 const PENDING_TIMEOUT_MS = 6 * 60_000;
@@ -12,12 +13,13 @@ function oauthError(message, status = 409, code = 'oauth_flow_error') {
 }
 
 class AdminOAuth {
-  constructor({ flow, flowFactory, accountStore, accountPool, quotaManager, proxyManager, now = () => Date.now() }) {
+  constructor({ flow, flowFactory, accountStore, accountPool, quotaManager, proxyManager, fetchImpl = nativeCloudCodeFetch, now = () => Date.now() }) {
     this.flowFactory = flowFactory || (() => flow);
     this.accountStore = accountStore;
     this.accountPool = accountPool;
     this.quotaManager = quotaManager;
     this.proxyManager = proxyManager;
+    this.fetchImpl = fetchImpl;
     this.now = now;
     this.current = null;
   }
@@ -31,6 +33,7 @@ class AdminOAuth {
       current.state = 'failed';
       current.error = '授权已超时，请重新发起。';
       current.url = '';
+      current.abort.abort();
     }
   }
 
@@ -63,37 +66,45 @@ class AdminOAuth {
       startedAt: this.now(),
       url: '',
       proxyId,
+      abort: new AbortController(),
       account: null,
       error: ''
     };
     this.current = current;
-    const flow = this.flowFactory();
-    current.flow = flow;
+    const release = proxy ? this.proxyManager.holdProxy(proxy) : null;
     let readyResolve;
     const ready = new Promise((resolve) => { readyResolve = resolve; });
-    current.done = Promise.resolve().then(() => flow.start({
-      onReady: ({ url }) => {
-        if (current.state !== 'starting') return;
-        current.state = 'waiting';
-        current.url = url;
-        readyResolve();
-      }
-    })).then((account) => {
-      if (current.state === 'cancelled') return;
-      const saved = this.accountStore.save(account, { newGrant: true });
-      if (proxyId) this.proxyManager.bind(saved.id, proxyId);
+    current.done = Promise.resolve().then(() => {
+      const fetchImpl = proxy ? (url, init) => this.proxyManager.via(proxy, url, init, this.fetchImpl) : this.fetchImpl;
+      current.flow = this.flowFactory({ fetchImpl });
+      return current.flow.start({
+        signal: current.abort.signal,
+        onReady: ({ url }) => {
+          if (current.state !== 'starting') return;
+          current.state = 'waiting';
+          current.url = url;
+          readyResolve();
+        }
+      });
+    }).then((account) => {
+      this.prune();
+      if (current.abort.signal.aborted) return;
+      const saved = this.accountStore.save(account, { newGrant: true, proxyId: proxyId || undefined });
       this.accountPool.reload();
       void this.quotaManager?.refreshAccount?.(saved.id, { force: true, summaryOnly: false })?.catch?.(() => {});
       current.state = 'complete';
       current.account = { id: saved.id, email: saved.email || '', emailMasked: maskEmail(saved.email) };
       current.url = '';
     }).catch((error) => {
-      if (current.state === 'cancelled') return;
+      if (current.abort.signal.aborted) return;
       current.state = 'failed';
       current.url = '';
-      current.error = '授权未完成：回调无效、账号已存在或授权服务不可达。请重新发起。';
-      console.error('[agy-manager] account oauth failed:', error?.message || error);
+      if (error?.code === 'proxy_management_error' || error?.code === 'account_identity_conflict') current.error = error.message;
+      else if (['ENOSPC', 'EACCES', 'EROFS'].includes(error?.code)) current.error = '账号设置未能写入，请检查存储空间和文件权限。';
+      else current.error = '授权未完成，请检查回调和授权服务后重新发起。';
+      console.error('[agy-manager] account oauth failed:', error?.code || 'oauth_flow_error');
     }).finally(() => {
+      release?.();
       readyResolve();
     });
     await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 2000))]);
@@ -120,7 +131,7 @@ class AdminOAuth {
     if (current.state === 'complete') throw oauthError('账号已保存，无需取消。', 409, 'oauth_flow_complete');
     current.state = 'cancelled';
     current.url = '';
-    try { current.flow?.active?.close?.(); } catch { /* closing the callback server is best effort */ }
+    current.abort.abort();
     return this.status(id);
   }
 }

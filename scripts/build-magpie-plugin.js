@@ -7,8 +7,9 @@ const root = path.resolve(__dirname, "..");
 const destination = process.argv[2] && path.resolve(process.argv[2]);
 if (!destination || fs.existsSync(destination))
   throw new Error("请指定尚不存在的安装包暂存目录");
+require("./verify-native-package").verifyNativePackage(root);
 fs.mkdirSync(destination, { recursive: true });
-for (const name of ["src", "native/bin", "node_modules", "plugins/magpie"]) {
+for (const name of ["src", "native/bin", "native/GO-LICENSE", "node_modules", "plugins/magpie"]) {
   fs.cpSync(path.join(root, name), path.join(destination, name), {
     recursive: true,
     filter: (source) => !source.endsWith(".DS_Store"),

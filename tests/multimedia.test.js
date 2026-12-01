@@ -5,10 +5,12 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const http = require('node:http');
 
 const { MediaStore, mediaPartFromBlock } = require('../src/multimedia');
 const { buildDirectRequest, DirectAntigravityProvider } = require('../src/direct-provider');
 const { normalizeAnthropic, prepareNativeMultimodal } = require('../src/protocol');
+const { approvedPeer, pinnedDispatcher } = require('../src/public-media-url');
 
 function response(body, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -37,6 +39,63 @@ test('media store persists uploads and resolves file IDs for an account scope', 
   const resolved = await store.resolve({ type: 'media', fileId: saved.id }, { scope: 'scope-a' });
   assert.equal(Buffer.from(resolved.data, 'base64').toString(), 'abc');
   await assert.rejects(() => store.resolve({ type: 'media', fileId: saved.id }, { scope: 'scope-b' }), /找不到多媒体文件/);
+  const stored = new URL(`https://fixture.invalid/v1/files/${saved.id}/content`);
+  await assert.rejects(store.resolve({ url: stored.href }, { scope: 'scope-b' }), { code: 'media_file_not_found' });
+  for (const part of [{ filePath: store.contentPath(saved.id) }, { url: new URL('file://' + store.contentPath(saved.id)).href }]) {
+    await assert.rejects(store.resolve(part, { scope: 'scope-a' }), { code: 'local_media_not_allowed' });
+  }
+});
+
+test('public attachment redirects resolve every destination and cancellation releases pending DNS', async () => {
+  const hosts = [];
+  const fetched = [];
+  const store = new MediaStore({
+    directory: __dirname,
+    lookup: async host => { hosts.push(host); return [{ address: '8.8.8.8' }]; },
+    fetchImpl: async (url, init) => {
+      assert.equal(init.redirect, 'manual');
+      assert.ok(init.dispatcher);
+      fetched.push(url.hostname);
+      return fetched.length === 1 ? new Response(null, { status: 302, headers: { location: 'https://cdn.invalid/image.png' } })
+        : new Response('img', { headers: { 'content-type': 'image/png' } });
+    },
+  });
+  const result = await store.resolve({ url: 'https://assets.invalid/reference' });
+  assert.equal(Buffer.from(result.data, 'base64').toString(), 'img');
+  assert.deepEqual(hosts, ['assets.invalid', 'cdn.invalid']);
+  assert.deepEqual(fetched, hosts);
+  const controller = new AbortController();
+  store.lookup = () => new Promise(() => {});
+  const waiting = store.resolve({ url: 'https://assets.invalid/reference' }, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  assert.equal(fetched.length, 2);
+});
+
+test('public media address policy accepts global unicast and rejects non-public or mixed records', async () => {
+  const url = new URL('https://assets.invalid/sample.png');
+  const resolve = (...addresses) => approvedPeer(url, undefined, async () => addresses.map(address => ({ address })));
+  assert.equal(await resolve('2606:4700:4700::1111'), '2606:4700:4700::1111');
+  assert.equal(await resolve('8.8.8.8'), '8.8.8.8');
+  for (const reserved of ['127.0.0.1', '100.64.0.1', '192.0.2.1', '::1', '::ffff:c000:201', 'fe90::1', '2001:db8::1']) {
+    assert.equal(await resolve('8.8.8.8', reserved), null);
+  }
+});
+
+test('media transport connects to the supplied peer while preserving the original HTTP host', async t => {
+  const server = http.createServer((req, res) => res.end(req.headers.host));
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = new URL(`http://fixture.invalid:${server.address().port}/sample`);
+  // Loopback is injected into the low-level transport for this local HTTP
+  // fixture. The address-policy tests above cover the normal public entry.
+  const dispatcher = pinnedDispatcher(url, '127.0.0.1');
+  try {
+    const response = await require('undici/index.js').fetch(url, { dispatcher });
+    assert.equal(await response.text(), url.host);
+  } finally {
+    await dispatcher.destroy();
+  }
 });
 
 test('generated images use readable extensions while legacy .bin files and scoped deletion keep working', t => {

@@ -47,30 +47,45 @@ function registerAccountRoutes(app, ctx) {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const hasEnabled = typeof body.enabled === 'boolean';
     const hasWeight = body.weight !== undefined;
+    const hasProxy = body.proxyId !== undefined;
     const hasNote = body.note !== undefined;
-    if (!hasEnabled && !hasWeight && !hasNote) return fail(reply, 400, 'empty_update', '没有需要更新的字段。');
+    if (!hasEnabled && !hasWeight && !hasNote && !hasProxy) return fail(reply, 400, 'empty_update', '没有需要更新的字段。');
     if (hasNote && (typeof body.note !== 'string' || body.note.trim().length > 500)) {
       return fail(reply, 400, 'invalid_note', '备注必须是 0-500 个字符的文本。');
     }
     const started = Date.now();
     try {
       let result = null;
-      if (hasEnabled || hasWeight) {
-        result = await gateway.adminRequest('PATCH', `/_admin/v1/accounts/${encodeURIComponent(id)}`, {
+      if (hasEnabled || hasWeight || hasProxy) {
+        // Older gateways return 404 for /settings before changing any fields.
+        const path = `/_admin/v1/accounts/${encodeURIComponent(id)}${hasProxy ? '/settings' : ''}`;
+        result = await gateway.adminRequest('PATCH', path, {
           enabled: hasEnabled ? body.enabled : undefined,
           weight: hasWeight ? body.weight : undefined,
+          proxyId: body.proxyId,
           provider: body.provider
         });
       }
-      if (hasNote) notes.set(id, body.note, user.username);
+      if (hasNote) {
+        try { notes.set(id, body.note, user.username); }
+        catch (error) {
+          if (!result) throw error;
+          auditWrite(req, user, 'account.update', id, started, 'partial', 'note_save_failed');
+          return fail(reply, 503, 'account_note_save_failed', '账号调度设置已保存，备注保存失败。请重试保存备注。');
+        }
+      }
       auditWrite(req, user, 'account.update', id, started, 'ok', JSON.stringify({
         enabled: hasEnabled ? body.enabled : undefined,
         weight: hasWeight ? body.weight : undefined,
+        proxyId: body.proxyId,
         note: hasNote ? (String(body.note || '').trim() ? 'set' : 'cleared') : undefined
       }));
       return { ok: true, data: { account: result?.account || null } };
     } catch (error) {
       auditWrite(req, user, 'account.update', id, started, 'failed');
+      if (hasProxy && error.code === 'admin_route_not_found') {
+        return fail(reply, 503, 'account_settings_unavailable', '当前网关不支持同时保存调度设置和出口，请更新网关。');
+      }
       return gatewayFail(reply, error);
     }
   });
@@ -82,7 +97,7 @@ function registerAccountRoutes(app, ctx) {
     const provider = String(req.body?.provider || req.query?.provider || '');
     const started = Date.now();
     try {
-      const result = await gateway.adminRequest('POST', `/_admin/v1/accounts/${encodeURIComponent(id)}/recheck${providerQuery(provider)}`);
+      const result = await gateway.adminRequest('POST', `/_admin/v1/accounts/${encodeURIComponent(id)}/recheck${providerQuery(provider)}`, undefined, { timeout: 20000 });
       auditWrite(req, user, 'account.recheck', id, started, 'ok', JSON.stringify({ provider }));
       return { ok: true, data: result };
     } catch (error) {

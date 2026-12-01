@@ -157,3 +157,23 @@ test('video dispatch uses a grant supporting every included video MIME and rejec
   await assert.rejects(send([mp4]), {status:400, code:'unsupported_video_input'});
   assert.deepEqual(f.visits, ['c','a']);
 });
+
+test('a temporarily unavailable catalog retries after backoff and never admits an unknown grant',async t=>{
+  const f=fixture(t);
+  let now=Date.now(), discoveries=0;
+  f.pool.now=()=>now;
+  f.proxy.bind('a',null);
+  f.proxy.bind('b',null);
+  const entry=f.pool.entries.get('c');
+  entry.provider.listModels=async()=>{
+    if (++discoveries===1) throw new Error('temporarily unavailable');
+    return [model];
+  };
+  await assert.rejects(f.use(),{status:429});
+  await assert.rejects(f.use(),{status:429});
+  assert.equal(discoveries,1);
+  assert.deepEqual(f.visits,[]);
+  now+=6000;
+  assert.equal((await f.use()).accountId,'c');
+  assert.equal(discoveries,2);
+});

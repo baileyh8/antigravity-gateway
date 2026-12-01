@@ -21,6 +21,7 @@ export function EditAccountDialog({
   const [weight, setWeight] = useState(String(account.weight || 1));
   const [note, setNote] = useState(account.note || '');
   const [proxyId, setProxyId] = useState(proxies?.bindings?.[bindingKey] || '');
+  const [savedSettings, setSavedSettings] = useState({ enabled: account.enabled, weight: account.weight || 1, proxyId });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -30,20 +31,24 @@ export function EditAccountDialog({
     try {
       const value = Number(weight);
       if (!Number.isInteger(value) || value < 1 || value > 100) throw new Error('权重必须是 1-100 的整数。');
-      await api(`/accounts/${encodeURIComponent(account.id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ enabled, weight: value, note, provider: account.providerType })
-      });
-      const currentProxy = proxies?.bindings?.[bindingKey] || '';
-      if ((proxyId || '') !== currentProxy) {
-        await api(`/accounts/${encodeURIComponent(account.id)}/proxy`, {
-          method: 'PUT',
-          body: JSON.stringify({ proxyId: proxyId || null, provider: account.providerType })
+      const changes = {
+        enabled: enabled !== savedSettings.enabled ? enabled : undefined,
+        weight: value !== savedSettings.weight ? value : undefined,
+        note: note !== (account.note || '') ? note : undefined,
+        proxyId: proxies && proxyId !== savedSettings.proxyId ? (proxyId || null) : undefined
+      };
+      if (Object.values(changes).some((field) => field !== undefined)) {
+        await api(`/accounts/${encodeURIComponent(account.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ ...changes, provider: account.providerType })
         });
       }
       onSaved('账号设置已保存');
       onClose();
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'account_note_save_failed') {
+        setSavedSettings({ enabled, weight: Number(weight), proxyId });
+      }
       setError(err instanceof ApiError || err instanceof Error ? err.message : '保存失败');
     } finally {
       setSaving(false);

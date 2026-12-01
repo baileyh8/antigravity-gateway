@@ -165,8 +165,12 @@ function pruneAudit() {
 
 function readAudit({ days = 30, action = '', actor = '', page = 1, size = 20 } = {}) {
   ensureDataDir();
-  const cutoff = Date.now() - Math.max(1, Math.min(180, Number(days) || 30)) * 86400_000;
-  const cutoffDate = new Date(cutoff);
+  const now = Date.now();
+  const cutoffDate = new Date(now);
+  cutoffDate.setHours(0, 0, 0, 0);
+  cutoffDate.setDate(cutoffDate.getDate() + 1 - Math.max(1, Math.min(180, Number(days) || 30)));
+  const cutoff = cutoffDate.getTime();
+  let bytesTruncated = false;
   const cutoffMonth = `${cutoffDate.getFullYear()}${String(cutoffDate.getMonth() + 1).padStart(2, '0')}`;
   const rows = [];
   let files = [];
@@ -176,13 +180,15 @@ function readAudit({ days = 30, action = '', actor = '', page = 1, size = 20 } =
   } catch { files = []; }
   let scanned = 0;
   for (const name of files.sort().reverse()) {
-    for (const line of reverseLines(path.join(config.dataDir, name), 4 * 1024 * 1024)) {
+    const file = path.join(config.dataDir, name);
+    bytesTruncated ||= fs.statSync(file).size > 4 * 1024 * 1024;
+    for (const line of reverseLines(file, 4 * 1024 * 1024)) {
       if (++scanned > 20000) break;
       if (!line) continue;
       let row;
       try { row = JSON.parse(line); } catch { continue; }
       const at = Date.parse(row.ts);
-      if (!Number.isFinite(at) || at < cutoff) continue;
+      if (!Number.isFinite(at) || at < cutoff || at > now) continue;
       if (action && !String(row.action || '').includes(action)) continue;
       if (actor && !String(row.actor || '').toLowerCase().includes(String(actor).toLowerCase())) continue;
       rows.push(row);
@@ -193,7 +199,8 @@ function readAudit({ days = 30, action = '', actor = '', page = 1, size = 20 } =
   const currentPage = Math.max(1, Number(page) || 1);
   const limit = Math.max(1, Math.min(200, Number(size) || 20));
   const start = (currentPage - 1) * limit;
-  return { items: rows.slice(start, start + limit), total: rows.length, page: currentPage, size: limit, hasMore: start + limit < rows.length };
+  return { from: cutoffDate.toISOString(), to: new Date(now).toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    items: rows.slice(start, start + limit), total: rows.length, truncated: bytesTruncated || scanned > 20000, page: currentPage, size: limit, hasMore: start + limit < rows.length };
 }
 
 function flushAudit() {

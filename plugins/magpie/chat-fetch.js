@@ -6,33 +6,39 @@ const { clientError, cooldownSeconds } = require('../../src/client-error');
 const { quotaReserveResponse } = require('./admission-response');
 const { CAPTURED_IMAGE_MODEL } = require('../../src/image-model-config');
 const { GENERATE, EDIT, readImageRequest, imageResponse } = require('./image-route');
+const { requirePoolLogin } = require('./pool-identity');
+const { readBody, bodyBudget, mediaAdmission, chatBodyLimit } = require('./request-body');
 
 // Only Magpie's selected chat request reaches the embedded executor. The input
 // URL is a host route, never a destination to forward with account credentials.
 function createChatFetch(routing, getAuth, schemaPool) {
   return async (input, init) => {
     const startedAt = Date.now();
-    const request = new Request(input, init);
+    const callerSignal = init?.signal ?? input?.signal;
+    const signal = callerSignal && routing.signal ? AbortSignal.any([callerSignal, routing.signal]) : callerSignal || routing.signal;
     let model = '';
-    const options = { signal: request.signal, pool: schemaPool };
+    const options = { signal, pool: schemaPool };
+    const bodyLease = bodyBudget.reservation(3);
+    let editLease;
     try {
-      const path = new URL(request.url).pathname;
-      if (request.method === 'POST' && (path === GENERATE || path === EDIT)) {
-        const image = await readImageRequest(request, path);
+      const path = new URL(input?.url || input).pathname;
+      const method = (init?.method || input?.method || 'GET').toUpperCase();
+      if (method !== 'POST' || ![GENERATE, EDIT, '/v1/chat/completions'].includes(path)) {
+        return Response.json({ error: { code: 'unsupported_plugin_route' } }, { status: 404 });
+      }
+      await requirePoolLogin(getAuth);
+      signal?.throwIfAborted();
+      const request = new Request(input, { ...init, signal });
+      if (path === GENERATE || path === EDIT) {
+        if (path === EDIT) editLease = await mediaAdmission.acquire(request.signal);
+        const image = await readImageRequest(request, path, { reserveBodyBytes: bodyLease.reserve, reserveMediaBytes: editLease?.reserve });
         model = image.model;
         return imageResponse(await routing.dispatch(getAuth, request.headers, image, model, {
           signal: request.signal, startedAt, imagePath: path,
         }));
       }
-      if (request.method !== 'POST' || path !== '/v1/chat/completions') {
-        return Response.json({ error: { code: 'unsupported_plugin_route' } }, { status: 404 });
-      }
-      let payload;
-      try { payload = await request.json(); }
-      catch {
-        request.signal.throwIfAborted();
-        return Response.json({ error: { code: 'invalid_json' } }, { status: 400 });
-      }
+      const payload = await readBody(request, { limit: chatBodyLimit, reserveBytes: bodyLease.reserve,
+        sizeCode: 'request_too_large', invalidCode: 'invalid_json' });
       if (!payload || !Array.isArray(payload.messages) || typeof payload.model !== 'string' || !payload.model) {
         return Response.json({ error: { code: 'invalid_chat_request' } }, { status: 400 });
       }
@@ -41,8 +47,15 @@ function createChatFetch(routing, getAuth, schemaPool) {
         return Response.json({ error: { code: 'image_only_model', message: '该模型使用图片生成接口。' } }, { status: 400 });
       }
       const normalized = await normalizeChatAsync(payload, options);
-      const result = await routing.dispatch(getAuth, request.headers, normalized, payload.model, { signal: request.signal, startedAt });
-      const body = chatResponse(payload.model, await finalizeModelResultAsync(normalized, result, options));
+      const body = await routing.dispatch(getAuth, request.headers, normalized, payload.model, {
+        signal: request.signal, startedAt,
+        finalize: async result => {
+          if (!normalized.tools.length && result.toolCalls?.length) {
+            throw Object.assign(new Error('模型请求了客户端未提供的工具。'), { code: 'invalid_tool_call', status: 502 });
+          }
+          return chatResponse(payload.model, await finalizeModelResultAsync(normalized, result, options));
+        },
+      });
       if (!normalized.stream) return Response.json(body);
       const events = chatCompletionEvents(body, { includeUsage: true });
       const encoder = new TextEncoder();
@@ -55,7 +68,7 @@ function createChatFetch(routing, getAuth, schemaPool) {
         cancel() { events.return(); }
       }), { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' } });
     } catch (error) {
-      request.signal.throwIfAborted();
+      signal?.throwIfAborted();
       const reserve = quotaReserveResponse(error, model);
       if (reserve) return reserve;
       const retry = cooldownSeconds(error);
@@ -68,6 +81,9 @@ function createChatFetch(routing, getAuth, schemaPool) {
       return Response.json({ error: detail }, {
         status, headers: retry ? { 'retry-after': String(retry) } : {}
       });
+    } finally {
+      editLease?.release();
+      bodyLease.release();
     }
   };
 }

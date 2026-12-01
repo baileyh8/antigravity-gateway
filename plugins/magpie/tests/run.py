@@ -47,6 +47,9 @@ def wait(check, seconds=15):
 
 
 def package(home):
+    # Resolve production modules from the installed tarball in release checks.
+    # Synthetic grants, data and receipts still come from the test fixture.
+    source = Path(os.environ.get('AGY_ACCEPTANCE_PACKAGE_DIR', REPO)).resolve(strict=True)
     pkg = home / 'plugin'
     pkg.mkdir()
     modules = {'AccountStore': 'src/account-store', 'AccountPool': 'src/account-pool',
@@ -57,15 +60,15 @@ def package(home):
                'nativeCloudCodeFetch': 'src/agy-native-transport', 'resolveNativeBinary': 'src/agy-native-transport'}
     entry = home / 'bundle.cjs'
     entry.write_text('module.exports={' + ','.join(
-        f'{name}:require({json.dumps(str(REPO / module))}).{name}' for name, module in modules.items()) + '}')
+        f'{name}:require({json.dumps(str(source / module))}).{name}' for name, module in modules.items()) + '}')
     subprocess.run(['bun', 'build', str(entry), '--target=bun', '--format=cjs', '--outfile='+str(pkg/'core.cjs')],
                    check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(['bun','build',str(REPO/'src/schema-worker.js'),'--target=bun','--format=cjs',
+    subprocess.run(['bun','build',str(source/'src/schema-worker.js'),'--target=bun','--format=cjs',
                     '--outfile='+str(pkg/'schema-worker.cjs')],check=True,stdout=subprocess.DEVNULL)
     target = pkg / 'native/bin'
     target.mkdir(parents=True)
     arch = {'arm64': 'arm64', 'x86_64': 'x64'}[platform.machine()]
-    manifest = REPO / 'native/bin/manifest.json'
+    manifest = source / 'native/bin/manifest.json'
     native = json.loads(manifest.read_text())['platforms']['darwin-'+arch]['file']
     shutil.copyfile(manifest, target/'manifest.json')
     shutil.copyfile(manifest.parent/native, target/native)

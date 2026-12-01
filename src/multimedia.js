@@ -1,9 +1,10 @@
 'use strict';
 
 const crypto = require('node:crypto');
-const dns = require('node:dns').promises;
 const fs = require('node:fs');
-const net = require('node:net');
+const { fileURLToPath } = require('node:url');
+const { fetch: fetchMedia } = require('undici/index.js');
+const { approvedPeer, pinnedDispatcher } = require('./public-media-url');
 const path = require('node:path');
 
 const DEFAULT_MEDIA_LIMIT = Number(process.env.ANTIGRAVITY_GATEWAY_MEDIA_LIMIT || 96 * 1024 * 1024);
@@ -129,28 +130,11 @@ function mediaPartFromBlock(block, protocol = '') {
   return null;
 }
 
-function isPrivateAddress(address) {
-  const value = String(address || '').toLowerCase();
-  if (net.isIPv4(value)) {
-    const parts = value.split('.').map(Number);
-    return parts[0] === 10 || parts[0] === 127 || parts[0] === 0
-      || (parts[0] === 169 && parts[1] === 254)
-      || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31)
-      || (parts[0] === 192 && parts[1] === 168)
-      || (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127)
-      || parts[0] >= 224;
-  }
-  if (net.isIPv6(value)) return value === '::1' || value === '::' || value.startsWith('fc') || value.startsWith('fd') || value.startsWith('fe80:') || value.startsWith('::ffff:127.');
-  return true;
-}
-
-async function assertPublicUrl(input) {
+function mediaUrl(input, base) {
   let url;
-  try { url = new URL(input); } catch { throw new MultimediaError('多媒体 URL 无效。', { code: 'invalid_media_url' }); }
-  if (!['http:', 'https:'].includes(url.protocol)) throw new MultimediaError('远程多媒体只支持 HTTP/HTTPS URL。', { code: 'invalid_media_url' });
-  const records = await dns.lookup(url.hostname, { all: true }).catch(() => []);
-  if (!records.length || records.some((record) => isPrivateAddress(record.address))) {
-    throw new MultimediaError('远程多媒体 URL 指向不可访问的私有地址。', { code: 'media_url_not_allowed' });
+  try { url = new URL(input, base); } catch { throw new MultimediaError('多媒体 URL 无效。', { code: 'invalid_media_url' }); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new MultimediaError('远程多媒体需要不含凭据的 HTTP/HTTPS URL。', { code: 'invalid_media_url' });
   }
   return url;
 }
@@ -192,11 +176,12 @@ async function responseBuffer(response, limit, reserveBytes = () => {}) {
 }
 
 class MediaStore {
-  constructor({ directory, fsImpl = fs, fetchImpl = globalThis.fetch, maxBytes = DEFAULT_MEDIA_LIMIT, maxTotalBytes = DEFAULT_TOTAL_MEDIA_LIMIT } = {}) {
+  constructor({ directory, fsImpl = fs, fetchImpl = fetchMedia, lookup, maxBytes = DEFAULT_MEDIA_LIMIT, maxTotalBytes = DEFAULT_TOTAL_MEDIA_LIMIT } = {}) {
     if (!directory) throw new Error('MediaStore requires directory');
     this.directory = directory;
     this.fs = fsImpl;
     this.fetchImpl = fetchImpl;
+    this.lookup = lookup;
     this.maxBytes = Math.max(1024, Number(maxBytes) || DEFAULT_MEDIA_LIMIT);
     this.diskLimit = Math.max(0, Number(process.env.ANTIGRAVITY_GATEWAY_MEDIA_DISK_BYTES || 0));
     this.diskBytes = null;
@@ -322,7 +307,43 @@ class MediaStore {
     return true;
   }
 
-  async resolve(part, { scope = '', signal, reserveBytes = () => {} } = {}) {
+  async resolve(part, { scope = '', signal, reserveBytes = () => {}, localMediaRoot } = {}) {
+    signal?.throwIfAborted();
+    if (part.filePath || /^file:/i.test(String(part.url || '').trim())) {
+      const denied = () => new MultimediaError('附件请使用上传文件 ID、内联数据或公网 URL。', { code: 'local_media_not_allowed' });
+      // Only an in-process caller can grant a private, operator-managed flat
+      // media directory. No HTTP or plugin request sets this option.
+      if (!localMediaRoot || !path.isAbsolute(localMediaRoot)) throw denied();
+      const root = await this.fs.promises.realpath(localMediaRoot);
+      let target;
+      try { target = path.resolve(root, part.filePath || fileURLToPath(part.url)); } catch { throw denied(); }
+      if (path.dirname(target) !== root) throw denied();
+      const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+      if (!O_NOFOLLOW) throw denied();
+      let file;
+      try {
+        file = await this.fs.promises.open(target, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        const stat = await file.stat();
+        if (!stat.isFile() || !stat.size || stat.size > this.maxBytes) throw new MultimediaError('本地附件为空或超过单文件上限。', { code: 'media_too_large', status: 413 });
+        reserveBytes(stat.size);
+        // Read only the reserved bytes, including if the file grows concurrently.
+        const buffer = Buffer.allocUnsafe(stat.size);
+        let bytes = 0;
+        while (bytes < stat.size) {
+          signal?.throwIfAborted();
+          const read = await file.read(buffer, bytes, stat.size - bytes, bytes);
+          if (!read.bytesRead) throw new MultimediaError('本地附件读取期间发生变化。', { code: 'media_file_changed' });
+          bytes += read.bytesRead;
+        }
+        return { ...part, mediaType: normalizeMime(usefulMime(part.mediaType), target),
+          data: buffer.toString('base64'), bytes, filename: part.filename || path.basename(target) };
+      } catch (error) {
+        if (error?.code === 'ELOOP' || error?.code === 'ENOENT') throw denied();
+        throw error;
+      } finally {
+        await file?.close();
+      }
+    }
     if (part.data) {
       const size = Buffer.byteLength(String(part.data), 'base64');
       if (size > this.maxBytes) throw new MultimediaError('多媒体文件超过单文件传输上限。', { code: 'media_too_large', status: 413 });
@@ -336,18 +357,9 @@ class MediaStore {
       if (!item) throw new MultimediaError(`找不到多媒体文件: ${part.fileId}`, { code: 'media_file_not_found', status: 404 });
       return { ...part, mediaType: normalizeMime(usefulMime(part.mediaType) || item.metadata.mediaType, item.metadata.filename), data: item.buffer.toString('base64'), bytes: item.buffer.length, filename: part.filename || item.metadata.filename };
     }
-    if (part.filePath || String(part.url || '').startsWith('file://')) {
-      const target = path.resolve(part.filePath || decodeURIComponent(new URL(part.url).pathname));
-      let stat;
-      try { stat = await this.fs.promises.stat(target); } catch { throw new MultimediaError(`找不到本地多媒体文件: ${target}`, { code: 'media_file_not_found', status: 404 }); }
-      if (!stat.isFile() || stat.size > this.maxBytes) throw new MultimediaError('本地多媒体不是文件或超过单文件传输上限。', { code: 'media_too_large', status: 413 });
-      reserveBytes(stat.size);
-      const buffer = await this.fs.promises.readFile(target);
-      return { ...part, mediaType: normalizeMime(usefulMime(part.mediaType), target), data: buffer.toString('base64'), bytes: buffer.length, filename: part.filename || path.basename(target) };
-    }
     if (part.url) {
       try {
-        const linked = new URL(part.url);
+        const linked = mediaUrl(part.url);
         const storedId = linked.pathname.match(/^\/v1\/files\/(file_[a-f0-9]{32})\/content$/)?.[1];
         if (storedId) {
           const item = await this.getAsync(storedId, { scope, reserveBytes });
@@ -357,26 +369,45 @@ class MediaStore {
       } catch (error) {
         if (error instanceof MultimediaError) throw error;
       }
-      let url = await assertPublicUrl(part.url);
-      let response;
+      let url = mediaUrl(part.url);
       try {
-        for (let redirect = 0; redirect < 5; redirect += 1) {
-          response = await this.fetchImpl(url, { signal, redirect: 'manual', headers: { accept: 'image/*,video/*,audio/*,application/pdf,text/plain,*/*;q=0.1' } });
-          if (![301, 302, 303, 307, 308].includes(response.status)) break;
-          const location = response.headers.get('location');
-          await response.body?.cancel().catch(() => {});
-          if (!location) break;
-          url = await assertPublicUrl(new URL(location, url).toString());
+        for (let hop = 0; hop < 5; hop++) {
+          const address = await approvedPeer(url, signal, this.lookup);
+          if (!address) throw new MultimediaError('远程多媒体需要可访问的公网地址。', { code: 'media_url_not_allowed' });
+          const dispatcher = pinnedDispatcher(url, address);
+          try {
+            const response = await this.fetchImpl(url, { dispatcher, signal, redirect: 'manual',
+              headers: { accept: 'image/*,video/*,audio/*,application/pdf,text/plain,*/*;q=0.1' } });
+            if ([301, 302, 303, 307, 308].includes(response.status)) {
+              const location = response.headers.get('location');
+              await response.body?.cancel();
+              if (!location || hop === 4) throw new MultimediaError('多媒体重定向无效或次数过多。', { code: 'invalid_media_redirect' });
+              url = mediaUrl(location, url);
+              continue;
+            }
+            const buffer = await responseBuffer(response, this.maxBytes, reserveBytes);
+            return { ...part, mediaType: normalizeMime(response.headers.get('content-type') || part.mediaType, url.pathname),
+              data: buffer.toString('base64'), bytes: buffer.length, filename: part.filename || path.basename(url.pathname) };
+          } finally {
+            await dispatcher.destroy();
+          }
         }
-      } catch (error) { throw new MultimediaError('远程多媒体下载失败。', { code: 'media_download_failed', details: error.message, cause: error }); }
-      const buffer = await responseBuffer(response, this.maxBytes, reserveBytes);
-      return { ...part, mediaType: normalizeMime(response.headers.get('content-type') || part.mediaType, url.pathname), data: buffer.toString('base64'), bytes: buffer.length, filename: part.filename || path.basename(url.pathname) };
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (error instanceof MultimediaError || Number.isInteger(error.status)) throw error;
+        throw new MultimediaError('远程多媒体下载失败。', { code: 'media_download_failed', cause: error });
+      }
     }
-    throw new MultimediaError('多媒体内容缺少 data、URL、file_id 或本地路径。');
+    throw new MultimediaError('多媒体内容缺少 data、URL 或 file_id。');
   }
 
   async resolveNormalized(normalized, options = {}) {
-    let total = 0;
+    let reserved = 0;
+    const resolution = { ...options, reserveBytes: bytes => {
+      if (reserved + bytes > this.maxTotalBytes) throw new MultimediaError('本次请求的多媒体总量超过传输上限。', { code: 'media_total_too_large', status: 413 });
+      options.reserveBytes?.(bytes);
+      reserved += bytes;
+    } };
     const messages = [];
     for (const message of normalized.messages || []) {
       const parts = [];
@@ -384,19 +415,13 @@ class MediaStore {
         if (part?.type === 'tool_result' && Array.isArray(part.media)) {
           const media = [];
           for (const item of part.media) {
-            const resolved = await this.resolve(item, options);
-            total += resolved.bytes || 0;
-            if (total > this.maxTotalBytes) throw new MultimediaError('本次请求的多媒体总量超过传输上限。', { code: 'media_total_too_large', status: 413 });
-            media.push(resolved);
+            media.push(await this.resolve(item, resolution));
           }
           parts.push({ ...part, media });
           continue;
         }
         if (part?.type !== 'media') { parts.push(part); continue; }
-        const resolved = await this.resolve(part, options);
-        total += resolved.bytes || 0;
-        if (total > this.maxTotalBytes) throw new MultimediaError('本次请求的多媒体总量超过传输上限。', { code: 'media_total_too_large', status: 413 });
-        parts.push(resolved);
+        parts.push(await this.resolve(part, resolution));
       }
       messages.push({ ...message, parts });
     }

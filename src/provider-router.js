@@ -20,14 +20,9 @@ class ProviderRouter {
   }
 
   async refreshModels(signal, { cloudcodeDiscovery } = {}) {
-    const result = await Promise.allSettled([
-      cloudcodeDiscovery
-        ? cloudcodeDiscovery(signal)
-        : this.cloudcodePool.listModels(signal, { force: true })
-    ]);
-    const cloudcode = result[0];
-    if (cloudcode.status === 'fulfilled') this.catalog.cloudcode = new Set(cloudcode.value);
-    if (!this.catalog.cloudcode.size) throw cloudcode.reason || new ProviderRouterError('没有发现任何可用模型。');
+    const models = await (cloudcodeDiscovery ? cloudcodeDiscovery(signal) : this.cloudcodePool.listModels(signal, { force: true }));
+    if (!models.length) throw new ProviderRouterError('没有发现任何可用模型。');
+    this.catalog.cloudcode = new Set(models);
     return this.models();
   }
 

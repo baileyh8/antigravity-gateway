@@ -84,7 +84,7 @@ async function acquireDirectoryGuard(configDir) {
   await new Promise((resolve, reject) => {
     server.once('error', (err) => {
       if (err.code === 'EADDRINUSE') {
-        reject(new Error(`数据目录已被正在运行的网关进程独占（守护端口 ${port} 冲突）。`));
+        reject(Object.assign(new Error(`数据目录已被正在运行的网关进程独占（守护端口 ${port} 冲突）。`), { code: 'data_directory_busy' }));
       } else {
         reject(err);
       }

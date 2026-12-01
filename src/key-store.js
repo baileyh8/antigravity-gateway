@@ -5,9 +5,10 @@ const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 
+const { JsonSnapshot, object } = require('./json-snapshot');
 const { ipAllowed, resolveClientIp } = require('./client-ip');
 const keyContext = require('./key-context');
-const { GatewayError } = require('./protocol');
+const { GatewayError } = require('./gateway-error');
 
 const MAX_KEYS = 200;
 const SAVE_INTERVAL_MS = 30_000;
@@ -34,7 +35,7 @@ function validateIpList(value) {
     const [ip, prefixSource] = entry.split('/');
     const family = net.isIP(ip);
     const max = family === 6 ? 128 : 32;
-    if (!family || (prefixSource !== undefined && (!/^\d+$/.test(prefixSource) || Number(prefixSource) > max))) {
+    if (entry.split('/').length > 2 || !family || (prefixSource !== undefined && (!/^\d+$/.test(prefixSource) || Number(prefixSource) > max))) {
       throw invalid(`IP 白名单条目无效：${entry}`);
     }
     return prefixSource === undefined ? ip : `${ip}/${Number(prefixSource)}`;
@@ -92,8 +93,26 @@ function normalizedKey(raw) {
   };
 }
 
+function validKey(key) {
+  const count = (value) => Number.isFinite(value) && value >= 0;
+  const strings = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string' && item.trim());
+  return object(key) && typeof key.id === 'string' && /^[a-f0-9]{8}$/.test(key.id)
+    && typeof key.hash === 'string' && /^[a-f0-9]{64}$/.test(key.hash)
+    && typeof key.enabled === 'boolean' && (key.expiresAt === null || (typeof key.expiresAt === 'string' && Number.isFinite(Date.parse(key.expiresAt))))
+    && strings(key.models) && strings(key.ipAllowlist) && validateIpList(key.ipAllowlist).length === key.ipAllowlist.length
+    && object(key.quota) && count(key.quota.tokens) && count(key.quota.requests) && count(key.ratePerMin)
+    && object(key.usage) && count(key.usage.tokens) && count(key.usage.requests)
+    && object(key.usage.byDay) && Object.values(key.usage.byDay).every((day) => object(day) && count(day.requests) && count(day.tokens) && Object.values(day).every(count))
+    && object(key.usage.byModel) && Object.values(key.usage.byModel).every(count);
+}
+
+function validStore(raw) {
+  return object(raw) && raw.version === 1 && Array.isArray(raw.keys) && raw.keys.every(validKey)
+    && new Set(raw.keys.map((key) => key.id)).size === raw.keys.length;
+}
+
 class KeyStore {
-  constructor({ configDir, pepper, multiKey = false, now = () => Date.now() }) {
+  constructor({ configDir, pepper, multiKey = false, now = () => Date.now(), fsImpl = fs }) {
     if (!configDir) throw new Error('KeyStore requires configDir');
     if (multiKey && !pepper) throw new Error('多密钥模式需要 key pepper。');
     this.file = path.join(configDir, 'api-keys.json');
@@ -102,6 +121,7 @@ class KeyStore {
     this.now = now;
     this.rate = new Map();
     this.dirty = false;
+    this.snapshot = new JsonSnapshot(this.file, fsImpl);
     this.state = this.load();
     this.byId = new Map(this.state.keys.map((key) => [key.id, key]));
     this.timer = setInterval(() => this.flush(), SAVE_INTERVAL_MS);
@@ -109,33 +129,26 @@ class KeyStore {
   }
 
   load() {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      if (!parsed || !Array.isArray(parsed.keys)) throw new Error('invalid shape');
-      return { version: 1, keys: parsed.keys.map(normalizedKey).filter((key) => key.id && key.hash), savedAt: parsed.savedAt || '' };
-    } catch (error) {
-      if (error.code !== 'ENOENT') {
-        // A broken key file must not silently drop keys; the gateway still
-        // accepts the legacy env key, but new keys stay unavailable.
-        console.error('[Antigravity Gateway] api-keys.json 读取失败，密钥管理暂不可用:', error.message);
-      }
-      return { version: 1, keys: [], savedAt: '' };
-    }
+    const stored = this.snapshot.read(validStore, { version: 1, keys: [], savedAt: '' });
+    return { ...stored, keys: stored.keys.map(normalizedKey) };
   }
 
-  save() {
+  save(keys = this.state.keys) {
     const cutoff = dayKey(this.now() - 31 * 86400000);
-    for (const key of this.state.keys) for (const day of Object.keys(key.usage.byDay)) if (day < cutoff) delete key.usage.byDay[day];
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const temporary = `${this.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    try {
-      fs.writeFileSync(temporary, `${JSON.stringify({ ...this.state, savedAt: new Date(this.now()).toISOString() }, null, 2)}\n`, { mode: 0o600 });
-      fs.renameSync(temporary, this.file);
-      fs.chmodSync(this.file, 0o600);
-      this.dirty = false;
-    } finally {
-      try { fs.rmSync(temporary, { force: true }); } catch { /* retain the original error */ }
-    }
+    const retained = keys.map((key) => {
+      const days = Object.entries(key.usage.byDay);
+      if (!days.some(([day]) => day < cutoff)) return key;
+      return { ...key, usage: { ...key.usage, byDay: Object.fromEntries(days.filter(([day]) => day >= cutoff)) } };
+    });
+    const next = { version: 1, keys: retained, savedAt: new Date(this.now()).toISOString() };
+    this.snapshot.write(next);
+    this.state = next;
+    this.byId = new Map(retained.map((key) => [key.id, key]));
+    this.dirty = false;
+  }
+
+  replace(key) {
+    this.save(this.state.keys.map((existing) => existing.id === key.id ? key : existing));
   }
 
   pruneRate() {
@@ -313,22 +326,23 @@ class KeyStore {
       note: String(note || '').slice(0, 200),
       usage: usageSeed()
     });
-    this.state.keys.push(key);
-    this.byId.set(id, key);
-    this.dirty = true;
-    this.save();
+    this.save([...this.state.keys, key]);
     return { key: this.list().find((item) => item.id === id), secret };
   }
 
   update(id, patch = {}) {
-    const key = this.byId.get(id);
-    if (!key) throw invalid('密钥不存在。', 404, 'key_not_found');
+    const existing = this.byId.get(id);
+    if (!existing) throw invalid('密钥不存在。', 404, 'key_not_found');
+    const key = { ...existing };
     if (patch.name !== undefined) {
       const name = String(patch.name || '').trim();
       if (!name || name.length > 64) throw invalid('密钥名称必须是 1-64 个字符。');
       key.name = name;
     }
-    if (patch.enabled !== undefined) key.enabled = Boolean(patch.enabled);
+    if (patch.enabled !== undefined) {
+      if (typeof patch.enabled !== 'boolean') throw invalid('启用状态必须为布尔值。');
+      key.enabled = patch.enabled;
+    }
     if (patch.expiresAt !== undefined) key.expiresAt = validateExpiresAt(patch.expiresAt);
     if (patch.models !== undefined) key.models = validateModels(patch.models);
     if (patch.ipAllowlist !== undefined) key.ipAllowlist = validateIpList(patch.ipAllowlist);
@@ -340,43 +354,40 @@ class KeyStore {
     }
     if (patch.ratePerMin !== undefined) key.ratePerMin = quotaValue(patch.ratePerMin, '每分钟请求上限');
     if (patch.note !== undefined) key.note = String(patch.note || '').slice(0, 200);
-    this.dirty = true;
-    this.save();
+    this.replace(key);
     return this.list().find((item) => item.id === id);
   }
 
   roll(id) {
     if (!this.multiKey) throw invalid('多密钥模式未启用。', 409, 'multi_key_disabled');
-    const key = this.byId.get(id);
-    if (!key) throw invalid('密钥不存在。', 404, 'key_not_found');
+    const existing = this.byId.get(id);
+    if (!existing) throw invalid('密钥不存在。', 404, 'key_not_found');
+    const key = { ...existing };
     const secret = `agy_sk_${id}_${crypto.randomBytes(24).toString('base64url')}`;
     key.hash = crypto.createHmac('sha256', this.pepper).update(secret).digest('hex');
     key.enabled = true;
     key.lastUsedAt = '';
-    this.dirty = true;
-    this.save();
+    this.replace(key);
     return { key: this.list().find((item) => item.id === id), secret };
   }
 
   resetUsage(id) {
-    const key = this.byId.get(id);
-    if (!key) throw invalid('密钥不存在。', 404, 'key_not_found');
+    const existing = this.byId.get(id);
+    if (!existing) throw invalid('密钥不存在。', 404, 'key_not_found');
+    const key = { ...existing };
     key.usage = usageSeed();
-    this.dirty = true;
-    this.save();
+    this.replace(key);
     return this.list().find((item) => item.id === id);
   }
 
   remove(id) {
     const index = this.state.keys.findIndex((item) => item.id === id);
     if (index < 0) throw invalid('密钥不存在。', 404, 'key_not_found');
-    const [removed] = this.state.keys.splice(index, 1);
-    this.byId.delete(id);
+    const removed = this.state.keys[index];
+    this.save(this.state.keys.filter((key) => key.id !== id));
     this.rate.delete(id);
-    this.dirty = true;
-    this.save();
     return { id: removed.id, name: removed.name, deleted: true };
   }
 }
 
-module.exports = { KeyStore, ipAllowed };
+module.exports = { KeyStore, ipAllowed, validKeyStore: validStore };

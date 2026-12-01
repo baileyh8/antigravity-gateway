@@ -7,6 +7,7 @@ const { executionSlots, waitBudget } = require('./admission-control');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DirectAntigravityProvider, DirectProviderError } = require('./direct-provider');
+const { imageModelName, CAPTURED_IMAGE_MODEL, ImageModelError } = require('./image-model-config');
 const { nativeCloudCodeFetch } = require('./agy-native-transport');
 const { errorDetails, maskEmail } = require('./diagnostic-log');
 const { accountGrantGeneration } = require('./account-store');
@@ -87,6 +88,7 @@ function accountFingerprint(account = {}) {
 class AccountPool {
   constructor({ store, fallbackProvider, usageStore, agyPath = '', fetchImpl = nativeCloudCodeFetch, providerFactory, fsImpl = fs, stateFile = '', now = () => Date.now(), proxyManager, diagnosticReporter, directoryGuard = null, capacityWaitBudget = waitBudget } = {}) {
     this.store = store;
+    if (proxyManager) store.attachProxyManager(proxyManager);
     this.fallbackProvider = fallbackProvider;
     this.usageStore = usageStore;
     this.agyPath = agyPath;
@@ -169,6 +171,7 @@ class AccountPool {
   }
 
   saveState() {
+    if (this.store.readOnly) return;
     clearTimeout(this.affinitySaveTimer);
     this.affinitySaveTimer = null;
     try {
@@ -533,7 +536,7 @@ class AccountPool {
     return { id, email: account.email || '', deleted: true };
   }
 
-  updateAccount(accountId, { enabled, weight } = {}) {
+  updateAccount(accountId, { enabled, weight, proxyId } = {}) {
     const id = String(accountId || '');
     const entry = this.entries.get(id);
     if (!entry) throw new DirectProviderError('账号不存在或已被删除。', { code: 'account_not_found', status: 404 });
@@ -546,10 +549,10 @@ class AccountPool {
       }
       patch.weight = Math.max(1, Math.round(value));
     }
-    if (!Object.keys(patch).length) {
+    if (!Object.keys(patch).length && proxyId === undefined) {
       return { account: this.status().find((item) => item.id === id), unchanged: true };
     }
-    const saved = this.store.update(id, patch);
+    const saved = this.store.update(id, patch, { proxyId });
     entry.account = saved;
     if (saved.enabled === false) {
       entry.cooldownUntil = 0;
@@ -561,7 +564,7 @@ class AccountPool {
       .every((candidate) => candidate.modelCatalogChecked);
     this.saveState();
     this.reportDiagnostic('account_updated', saved, { enabled: saved.enabled, weight: saved.weight });
-    return { account: this.status().find((item) => item.id === id) };
+    return { account: this.status().find((item) => item.id === id), ...(proxyId !== undefined ? { proxyId } : {}) };
   }
 
   eligible(model, excluded = new Set(), allowedIds) {
@@ -607,12 +610,16 @@ class AccountPool {
       .filter(Boolean))];
     const authoritative = typeof entry.provider.modelCatalog === 'function'
       ? entry.provider.modelCatalog()
-      : listed.length ? listed : null;
-    entry.supportedModels = Array.isArray(authoritative)
-      ? new Set(authoritative.map((model) => String(model || '').replace(/^models\//, '').trim()).filter(Boolean))
-      : null;
-    entry.modelCatalogChecked = true;
-    this.rebuildModelSupporters();
+      : listed.length || entry.supportedModels instanceof Set ? listed : null;
+    if (Array.isArray(authoritative)) {
+      entry.supportedModels = new Set(authoritative.map(model => String(model || '').replace(/^models\//, '').trim()).filter(Boolean));
+      entry.modelCatalogChecked = true;
+      entry.catalogRetryAt = 0;
+      this.rebuildModelSupporters();
+    } else {
+      entry.modelCatalogChecked = false;
+      entry.catalogRetryAt = this.now() + 5000;
+    }
     return listed;
   }
 
@@ -627,22 +634,19 @@ class AccountPool {
     const entries = [...this.entries.values()].filter((entry) => (
       entry.account.enabled !== false
       && this.isAccountHealthy(entry)
-      && !entry.modelCatalogChecked
+      && !entry.modelCatalogChecked && (entry.catalogRetryAt || 0) <= this.now()
     ));
-    if (!entries.length) {
-      this.modelCatalogsReady = true;
-      return;
-    }
+    if (!entries.length) return;
     this.modelCatalogDiscovery = Promise.allSettled(entries.map(async (entry) => {
       try { return await this.discoverEntryModels(entry, signal); }
       catch (error) {
         this.observeAccountFailure(entry, error, { source: 'model_discovery' });
-        entry.modelCatalogChecked = true;
-        entry.supportedModels = null;
+        entry.catalogRetryAt = this.now() + 5000;
         return [];
       }
     })).then(() => {
-      this.modelCatalogsReady = true;
+      this.modelCatalogsReady = [...this.entries.values()].filter(entry => entry.account.enabled !== false && this.isAccountHealthy(entry))
+        .every(entry => entry.modelCatalogChecked);
     }).finally(() => {
       this.modelCatalogDiscovery = null;
     });
@@ -809,8 +813,12 @@ class AccountPool {
       const localEntry = { account: { id: 'local-agy-session' }, healthState: 'available' };
       if (this.quotaProtected(localEntry, model)) throw quotaReserveError();
       this.refreshSelectedAccount(localEntry, model);
-      const releaseFallback = await this.admission.acquire(options.signal);
+      const canUseLocal = () => !this.hasManagedAccounts() && this.canUseFallback();
+      const lease = await this.admission.acquireAccount(() => canUseLocal() && this.admission.available('cloudcode', localEntry.account.id) ? localEntry : null,
+        { signal: options.signal, provider: 'cloudcode', hasCandidates: canUseLocal });
+      if (!lease) throw this.noAccountError(model, options.rateLimitRetry);
       try {
+        if (!canUseLocal()) throw this.noAccountError(model, options.rateLimitRetry);
         if (this.quotaProtected(localEntry, model)) throw quotaReserveError();
         options.onAccountSelected?.({
           accountId: 'local-agy-session',
@@ -835,7 +843,7 @@ class AccountPool {
       } catch (error) {
         if (errorCategory(error) === 'capacity') this.rememberCapacity(model, error);
         throw error;
-      } finally { releaseFallback(); }
+      } finally { lease.release(); }
     }
 
     if (!admitted) await this.ensureModelCatalogs(options.signal);
@@ -845,9 +853,14 @@ class AccountPool {
     let lastError, lastCooldown;
     while (true) {
       if (options.signal?.aborted) throw lastError || options.signal.reason || new Error('请求已取消');
+      let allowedIds;
+      if (failureSource === 'image_request') {
+        allowedIds = new Set([...this.entries.values()].filter(entry => this.canGenerateImage(entry, model)).map(entry => entry.account.id));
+        if (!allowedIds.size) throw new ImageModelError(model);
+      }
       const lease = admitted || await this.acquireManaged(model, options, attempted, {
         preferredAccountId: allowPreferred ? options.accountId : '',
-        allowSticky: attempted.size === 0
+        allowedIds, allowSticky: attempted.size === 0
       });
       const entry = lease?.entry;
       if (!entry) break;
@@ -887,7 +900,7 @@ class AccountPool {
         lastError = error;
         lastCooldown = undefined;
         if (!responseSeen) this.usageStore?.recordUpstream({ accountId: entry.account.id, model, success: false, count: true });
-        if (failureSource === 'model_request' && error.status === 429 && error.code === 'direct_upstream_error'
+        if (error.status === 429 && ['direct_upstream_error', 'direct_image_upstream_error'].includes(error.code)
           && !(error.accountRateLimit ?? hasAccountRateLimitEvidence(upstreamError(error.details)))) {
           throw error;
         }
@@ -931,10 +944,21 @@ class AccountPool {
     });
   }
 
+  canGenerateImage(entry, model) {
+    if (typeof entry.provider.imageModelCatalog === 'function') return entry.provider.imageModelCatalog().includes(model);
+    // Older custom providers only expose the captured image contract.
+    return model === CAPTURED_IMAGE_MODEL;
+  }
+
   async generateImage(request, options = {}) {
-    return this.executeWithPool('gemini-3.1-flash-image', options, {
-      invoke: (entry, opts) => entry.provider.generateImage(request, opts),
-      fallbackInvoke: (opts) => this.fallbackProvider.generateImage(request, opts),
+    const model = imageModelName(request.model);
+    const imageRequest = { ...request, model };
+    return this.executeWithPool(model, options, {
+      invoke: (entry, opts) => {
+        if (!this.canGenerateImage(entry, model)) throw new ImageModelError(model);
+        return entry.provider.generateImage(imageRequest, opts);
+      },
+      fallbackInvoke: (opts) => this.fallbackProvider.generateImage(imageRequest, opts),
       allowPreferred: true,
       includeFallbackAccountId: true,
       failureSource: 'image_request'

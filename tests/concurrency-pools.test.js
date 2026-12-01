@@ -75,13 +75,17 @@ test('resolved media budget rejects overload with 503 and is reusable after erro
   assert.equal(concurrencySnapshot().media.active, 0);
 });
 
-test('stored/local/remote media reserve before buffering and propagate budget errors', async t => {
+test('stored, explicitly granted local and remote media reserve before buffering', async t => {
   const store = new MediaStore({ directory: path.join(directory, 'budget-test') });
   const saved = await store.saveAsync(Buffer.from('abc'), { filename: 'x.mp4' });
   const reserveBytes = bytes => { assert.equal(bytes, 3); throw new MultimediaError('budget', { status: 503, code: 'memory_budget_exceeded' }); };
-  for (const part of [{ fileId: saved.id }, { url: `https://gateway.test/v1/files/${saved.id}/content` }, { filePath: store.contentPath(saved.id) }]) {
+  for (const part of [{ fileId: saved.id }, { url: `https://gateway.test/v1/files/${saved.id}/content` }]) {
     await assert.rejects(store.resolve(part, { reserveBytes }), { status: 503 });
   }
+  const localMediaRoot = await fs.promises.realpath(store.directory);
+  const fixture = { filePath: path.basename(store.contentPath(saved.id)) };
+  await assert.rejects(store.resolve(fixture, { localMediaRoot, reserveBytes }), { status: 503 });
+  assert.equal((await store.resolve(fixture, { localMediaRoot })).data, Buffer.from('abc').toString('base64'));
   let cancelled = false;
   store.fetchImpl = async () => new Response(new ReadableStream({ pull(controller) { controller.enqueue(new Uint8Array([1, 2, 3])); }, cancel() { cancelled = true; } }));
   await assert.rejects(store.resolve({ url: 'https://8.8.8.8/video.mp4' }, { reserveBytes }), { status: 503 });

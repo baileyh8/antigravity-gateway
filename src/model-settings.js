@@ -1,6 +1,6 @@
 'use strict';
 
-const crypto = require('node:crypto');
+const { JsonSnapshot, object } = require('./json-snapshot');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -8,36 +8,51 @@ function invalid(message) {
   return Object.assign(new Error(message), { status: 400, code: 'invalid_model_setting' });
 }
 
+const numericBounds = {
+  defaultTemperature: [0, 2],
+  defaultMaxTokens: [1, 1000000],
+  contextWindow: [1024, 10000000],
+  maxOutputTokens: [1, 1000000]
+};
+
+function safeName(name) {
+  return typeof name === 'string' && name.length > 0 && !['__proto__', 'constructor', 'prototype'].includes(name);
+}
+
+function validStore(raw) {
+  if (!object(raw) || raw.version !== 1 || !object(raw.models) || !object(raw.aliases)) return false;
+  for (const [id, model] of Object.entries(raw.models)) {
+    if (!safeName(id) || !object(model)) return false;
+    if (model.enabled !== undefined && typeof model.enabled !== 'boolean') return false;
+    if (model.aliases !== undefined) {
+      if (!Array.isArray(model.aliases)) return false;
+      if (!model.aliases.every((alias) => safeName(alias) && Object.hasOwn(raw.aliases, alias) && raw.aliases[alias] === id)) return false;
+    }
+    for (const [field, [min, max]] of Object.entries(numericBounds)) {
+      const value = model[field];
+      if (value !== undefined && (!Number.isFinite(value) || value < min || value > max)) return false;
+    }
+  }
+  for (const [alias, target] of Object.entries(raw.aliases)) {
+    if (!safeName(alias) || Object.hasOwn(raw.models, alias) || !safeName(target)) return false;
+    if (!Object.hasOwn(raw.models, target) || !raw.models[target].aliases?.includes(alias)) return false;
+  }
+  return true;
+}
+
 class ModelSettings {
   constructor({ configDir, fsImpl = fs } = {}) {
     this.file = path.join(configDir, 'models.json');
-    this.fs = fsImpl;
+    this.snapshot = new JsonSnapshot(this.file, fsImpl);
     this.state = this.load();
   }
 
   load() {
-    try {
-      const parsed = JSON.parse(this.fs.readFileSync(this.file, 'utf8'));
-      return {
-        version: 1,
-        aliases: parsed?.aliases && typeof parsed.aliases === 'object' ? parsed.aliases : {},
-        models: parsed?.models && typeof parsed.models === 'object' ? parsed.models : {}
-      };
-    } catch {
-      return { version: 1, aliases: {}, models: {} };
-    }
+    return this.snapshot.read(validStore, { version: 1, aliases: {}, models: {} });
   }
 
   save() {
-    this.fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const temporary = `${this.file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-    try {
-      this.fs.writeFileSync(temporary, `${JSON.stringify(this.state, null, 2)}\n`, { mode: 0o600 });
-      this.fs.renameSync(temporary, this.file);
-      this.fs.chmodSync(this.file, 0o600);
-    } finally {
-      try { this.fs.rmSync(temporary, { force: true }); } catch { /* retain original error */ }
-    }
+    this.snapshot.write(this.state);
   }
 
   aliases() {
@@ -54,7 +69,7 @@ class ModelSettings {
 
   update(id, patch = {}) {
     const modelId = String(id || '').trim();
-    if (!modelId) throw invalid('模型 ID 不能为空。');
+    if (!safeName(modelId)) throw invalid('模型 ID 无效。');
     const current = { ...(this.state.models[modelId] || {}) };
     if (patch.displayName !== undefined) current.displayName = String(patch.displayName || '').trim().slice(0, 100);
     if (patch.enabled !== undefined) {
@@ -101,4 +116,4 @@ class ModelSettings {
   }
 }
 
-module.exports = { ModelSettings };
+module.exports = { ModelSettings, validModelSettings: validStore };

@@ -49,9 +49,8 @@ async function adminRequest(method, pathname, body, { timeout = 5000 } = {}) {
     throw new GatewayError(message, { status: response.status === 401 ? 503 : response.status, code });
   }
   if (method !== 'GET') {
-    cache.delete('overview');
-    cache.delete('accounts');
-    for (const key of cache.keys()) if (key.startsWith('usage:')) cache.delete(key);
+    cache.clear();
+    inflight.clear();
   }
   return payload.data;
 }
@@ -69,10 +68,10 @@ async function cached(key, ttlMs, loader) {
   if (inflight.has(key)) return inflight.get(key);
   const promise = loader()
     .then((value) => {
-      cache.set(key, { at: Date.now(), value });
+      if (inflight.get(key) === promise) cache.set(key, { at: Date.now(), value });
       return value;
     })
-    .finally(() => { inflight.delete(key); });
+    .finally(() => { if (inflight.get(key) === promise) inflight.delete(key); });
   inflight.set(key, promise);
   return promise;
 }
