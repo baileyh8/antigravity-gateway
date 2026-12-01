@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
+import { createHash } from 'node:crypto'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
@@ -38,7 +39,7 @@ async function start() {
   }
   const pool = new AccountPool({ store, proxyManager: proxies, providerFactory: account => ({
     listModels: async () => models,
-    modelInfo: () => ({ maxTokens: 8192, maxOutputTokens: 128 }),
+    modelInfo: id => ({ maxTokens: 8192, maxOutputTokens: 128, supportsImages: id === model }),
     send: async (normalized, _model, {signal}) => {
       const parts = normalized.messages.flatMap(message => message.parts)
       const receipt = parts.find(part => part.type === 'tool_result')
@@ -57,6 +58,12 @@ async function start() {
       const actual = await response.text()
       if (!response.ok || actual !== account.id) throw Error('wrong bound exit')
       const usage = {input_tokens: 10, cache_read_tokens: 4, output_tokens: 2, total_tokens: 12}
+      if (tag === 'image-input') {
+        const media = parts.filter(p => p.type === 'media')
+        if (media.length !== 1 || media[0].mediaType !== 'image/png' || !media[0].data) throw Error('expected one inline PNG')
+        const digest = createHash('sha256').update(Buffer.from(media[0].data, 'base64')).digest('hex')
+        return {text: digest, toolCalls: [], usage}
+      }
       if (tag === 'signed-tool') {
         return {text: '', toolCalls: [{id:'call_test',name:'read_meter',arguments:{slot:7},thoughtSignature:signature}],usage}
       }

@@ -20,7 +20,10 @@ async function accountModels(pool, proxies, login, signal) {
       const limit = {};
       if (info.maxTokens > 0) limit.context = info.maxTokens;
       if (info.maxOutputTokens > 0) limit.output = info.maxOutputTokens;
-      return [model, { name: info.displayName || model, limit,
+      const image = typeof info.supportsImages === 'boolean' ? info.supportsImages
+        : Object.entries(info.supportedMimeTypes || {}).some(([type, supported]) =>
+          supported === true && type.toLowerCase().startsWith('image/'));
+      return [model, { name: info.displayName || model, limit, capabilities: { input: { text: true, image } },
         ...(typeof info.supportsThinking === 'boolean' ? { reasoning: info.supportsThinking } : {}) }];
     }));
   } finally {

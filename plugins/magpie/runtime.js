@@ -136,6 +136,7 @@ async function createRuntime(options = {}) {
         },
         { name: "Magpie" },
       );
+      if (Number.isFinite(opts.startedAt)) row.at = opts.startedAt;
       row.model = model;
       row.stream = normalized.stream;
       usage.recordClientRequest();
@@ -171,6 +172,14 @@ async function createRuntime(options = {}) {
               ...opts,
               sessionId: session,
               requestId: row.requestId,
+              onDelta: (text, part) => {
+                // The adapter buffers SSE for Magpie. Measure a real upstream text
+                // part, excluding replay prefixes, thinking and tool calls.
+                if (row.ttftMs == null && text && part?.text && !part.thought) {
+                  row.ttftMs = Math.max(0, Date.now() - row.at);
+                }
+                return opts.onDelta?.(text, part);
+              },
               onAccountSelected: ({ accountId }) => {
                 row.account = accountId;
               },

@@ -21,7 +21,7 @@ test('the login catalog uses its bound exit and only the granted chat models', a
     return () => { held = false; };
   } };
   assert.deepEqual(await accountModels(pool,proxies,login), {
-    'gemini-test':{name:'Test',limit:{context:650000,output:8192},reasoning:true}
+    'gemini-test':{name:'Test',limit:{context:650000,output:8192},capabilities:{input:{text:true,image:false}},reasoning:true}
   });
   assert.equal(held,false);
   pool.isCurrentEntry = () => false;

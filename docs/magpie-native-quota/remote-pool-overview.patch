@@ -1,0 +1,325 @@
+diff --git a/docs/subsystems/gui-shell.md b/docs/subsystems/gui-shell.md
+index 9033f0b..1fb003a 100644
+--- a/docs/subsystems/gui-shell.md
++++ b/docs/subsystems/gui-shell.md
+@@ -667,6 +667,17 @@ card's "Show … accounts" button keeps its room but is hidden and inert, so
+ the strip stays where it was. A menu bar cell asking for one of the
+ accounts unfolds them (`focusQuotaCard`). See `usage-all-fold.test.cjs`.
+ 
++On the Overview, a remote subscription with four or more named accounts
++and pooled percentage readings starts compact when there is no prior fold
++preference. The tray retains its own initial layout; an explicit fold is
++still shared. Existing fold preferences, including an empty old folded
++list, retain their meaning. Each comparable pool/window shows the number
++of included readings and, for cached windows, the oldest contributing
++timestamp. “Lowest remaining” opens the corresponding account; expired
++snapshots are excluded by the same aggregation step as the average. A
++missing window is never counted as zero. See the remote-pool case in
++`usage-all-fold.test.cjs`.
++
+ The Usage page's allowances are cards, or a table when the reader picks
+ Table in the Allowances head (`#quotaView`; zysicyj on X: a dozen-plus
+ accounts were hard to scan as cards). The pick is kept in localStorage
+diff --git a/internal/gui/assets/app.css b/internal/gui/assets/app.css
+index b7ddccd..e579c55 100644
+--- a/internal/gui/assets/app.css
++++ b/internal/gui/assets/app.css
+@@ -1287,6 +1287,8 @@ body.panel .row.pref.flash { border-radius: 10px; }
+ .quota-all-out { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
+ .quota-all-unknown { flex-basis: 100%; color: var(--muted); cursor: help; }
+ .quota-all .quota-all-fold { margin: -2px -5px -2px 0; }
++.quota-pool-meta, .quota-pool-low { flex: 1 1 100%; font-size: 10px; text-align: start; }
++.quota-pool-meta { color: var(--muted); }
+ .quota-all:last-child { margin-bottom: 0; }
+ /* in the panel, between the vendor's head and its accounts' cards */
+ .quota-all.pq-all { margin: 0; padding: 7px 12px 8px; border-radius: 10px; font-size: 11px; }
+diff --git a/internal/gui/assets/app.js b/internal/gui/assets/app.js
+index 4858b95..d9ddcc2 100644
+--- a/internal/gui/assets/app.js
++++ b/internal/gui/assets/app.js
+@@ -16610,7 +16610,7 @@ function renderQuotas(lazy) {
+     }
+     const all = !keys && several && quotaAllOf(subs);
+     if (all) card.append(all);
+-    const shut = all && quotaAllFolded(first.provider); // quotaall.js
++    const shut = all && quotaAllFolded(first.provider, all.hasAttribute("data-compact-pool")); // quotaall.js
+     // many accounts (Linx on X: twenty-odd): the same, each a row
+     const accts = !shut && !keys && several && subs.length > ACCTS_FOLD;
+     const folded = shut ? new Set(subs) : keys ? keysFolded(subs) : accts ? acctsFolded(subs) : new Set();
+@@ -17654,7 +17654,7 @@ function focusQuotaCard() {
+   const target = box.querySelector(`[data-card="${id}"]`) || box.querySelector(`[data-bal-card="${id}"]`) || box.querySelector(`[data-provider="${id}"]`);
+   // The one asked for is unfolded and opened in full.
+   const quota = quotas?.find((q) => trayCardID(q) === quotaFocus);
+-  if (quota?.user && window.setQuotaAllFolded?.(quota.provider, false)) return;
++  if (quota?.user && window.setQuotaAllFolded?.(quota.provider, false, !!box.querySelector(`.quota-all[data-compact-pool][data-fold="${CSS.escape(quota.provider)}"]`))) return;
+   if (quota?.user && !usageAcctOpen(quota, quotas.filter((q) => q.user && q.provider === quota.provider))) {
+     setUsageAccts([quota], true);
+     return; // the redraw queues focus once the account is visible
+diff --git a/internal/gui/assets/i18n.js b/internal/gui/assets/i18n.js
+index 1044492..efc779d 100644
+--- a/internal/gui/assets/i18n.js
++++ b/internal/gui/assets/i18n.js
+@@ -4868,6 +4868,9 @@ const I18N = {
+     "Show {n} more accounts": "展开其余 {n} 个账号",
+     "Show fewer accounts": "收起其余账号",
+     "All {n} accounts": "全部 {n} 个账号",
++    "{read}/{all} readings": "{read}/{all} 份读数",
++    "Oldest cached reading: {when}": "最早缓存：{when}",
++    "Lowest remaining: {n}": "最低剩余：{n}",
+     "These accounts' windows together: amounts of one unit are added up; a window said only as a share is the mean of the accounts on one plan, which have the same allowance. Each account is below.": "这些账号的窗口合起来：同一单位的额度相加；只给出百分比的窗口，取同一套餐账号的平均值（它们的额度相同）。各账号在下方。",
+     "The mean of {n} accounts on one plan": "同一套餐 {n} 个账号的平均值",
+     "Unlimited on each of {n} accounts": "{n} 个账号都不限量",
+@@ -10733,6 +10736,9 @@ const I18N = {
+     "Show {n} more accounts": "展開其餘 {n} 個帳號",
+     "Show fewer accounts": "收起其餘帳號",
+     "All {n} accounts": "全部 {n} 個帳號",
++    "{read}/{all} readings": "{read}/{all} 份讀數",
++    "Oldest cached reading: {when}": "最早快取：{when}",
++    "Lowest remaining: {n}": "最低剩餘：{n}",
+     "These accounts' windows together: amounts of one unit are added up; a window said only as a share is the mean of the accounts on one plan, which have the same allowance. Each account is below.": "這些帳號的視窗合起來：同一單位的額度相加；只給出百分比的視窗，取同一方案帳號的平均值（它們的額度相同）。各帳號在下方。",
+     "The mean of {n} accounts on one plan": "同一方案 {n} 個帳號的平均值",
+     "Unlimited on each of {n} accounts": "{n} 個帳號都不限量",
+@@ -16611,6 +16617,9 @@ const I18N = {
+     "Show {n} more accounts": "さらに {n} 個のアカウントを表示",
+     "Show fewer accounts": "アカウントの表示を減らす",
+     "All {n} accounts": "全 {n} アカウント",
++    "{read}/{all} readings": "計測済み {read}/{all}",
++    "Oldest cached reading: {when}": "最も古いキャッシュ：{when}",
++    "Lowest remaining: {n}": "最小残量：{n}",
+     "These accounts' windows together: amounts of one unit are added up; a window said only as a share is the mean of the accounts on one plan, which have the same allowance. Each account is below.": "これらのアカウントの枠の合計：同じ単位の量は足し合わせ、割合だけの枠は同じプランのアカウント（枠の大きさが同じ）の平均です。各アカウントは下にあります。",
+     "The mean of {n} accounts on one plan": "同じプランの {n} アカウントの平均",
+     "Unlimited on each of {n} accounts": "{n} アカウントすべて無制限",
+@@ -22509,6 +22518,9 @@ const I18N = {
+     "Show {n} more accounts": "{n} weitere Konten anzeigen",
+     "Show fewer accounts": "Weniger Konten anzeigen",
+     "All {n} accounts": "Alle {n} Konten",
++    "{read}/{all} readings": "{read}/{all} Messwerte",
++    "Oldest cached reading: {when}": "Ältester Cache: {when}",
++    "Lowest remaining: {n}": "Niedrigster Rest: {n}",
+     "These accounts' windows together: amounts of one unit are added up; a window said only as a share is the mean of the accounts on one plan, which have the same allowance. Each account is below.": "Die Fenster dieser Konten zusammen: Mengen derselben Einheit werden addiert; ein nur als Anteil genanntes Fenster ist der Mittelwert der Konten mit demselben Tarif, die dasselbe Kontingent haben. Die einzelnen Konten stehen darunter.",
+     "The mean of {n} accounts on one plan": "Mittelwert von {n} Konten mit demselben Tarif",
+     "Unlimited on each of {n} accounts": "Unbegrenzt bei allen {n} Konten",
+diff --git a/internal/gui/assets/quotaall.js b/internal/gui/assets/quotaall.js
+index e13e47c..3c43a25 100644
+--- a/internal/gui/assets/quotaall.js
++++ b/internal/gui/assets/quotaall.js
+@@ -34,7 +34,7 @@
+ // remembered by provider for the window and the panel alike
+ // (magpie.usageAllFolded): quotaAllFolded says whether a provider's are.
+ const WEEK = 7 * 864e5;
+-function mergeQuotas(subs, now = Date.now()) {
++function mergeQuotas(subs, now = Date.now(), compact = false) {
+   const read = subs.filter((q) => !q.error && (q.windows?.length || q.balance));
+   const unknown = subs.length - read.length;
+   const plans = new Set(read.map((q) => q.plan || ""));
+@@ -53,7 +53,15 @@ function mergeQuotas(subs, now = Date.now()) {
+       if (held) m.held++;
+       if (kind === "c") { m.amount += held ? w.limit : Math.max(0, w.amount || 0); m.limit += w.limit; }
+       else if (kind === "b") m.balance += w.balance;
+-      else if (kind !== "u") m.used += held ? 100 : to100(w.used);
++      else if (kind !== "u") {
++        const used = held ? 100 : to100(w.used);
++        m.used += used;
++        if (compact && Number.isFinite(w.used) && (!m.low || used > m.low.used)) m.low = { q, used };
++      }
++      if (compact && q.asOf) {
++        const at = Date.parse(q.asOf);
++        if (Number.isFinite(at)) m.cachedAt = Math.min(m.cachedAt ?? at, at);
++      }
+       const at = w.resetsAt && Date.parse(w.resetsAt);
+       if (at > now && (m.soon == null || at < m.soon)) m.soon = at;
+       const lost = (kind === "c" || kind === "b") && w.runsOut > 0 && w.runsOutAt && Date.parse(w.runsOutAt);
+@@ -76,6 +84,7 @@ function mergeQuotas(subs, now = Date.now()) {
+       out.used = Math.round((10 * m.used) / m.n) / 10;
+       if (plans.size > 1) out.plan = m.plan;
+     }
++    if (compact) Object.assign(out, { low: m.low, cachedAt: m.cachedAt });
+     if (m.soon) out.firstReset = new Date(m.soon).toISOString();
+     if (m.out > 0) Object.assign(out, { runsOut: m.out, runsOutAt: new Date(m.outAt).toISOString() });
+     windows.push(out);
+@@ -85,16 +94,22 @@ function mergeQuotas(subs, now = Date.now()) {
+ // quotaAll: the strip (above)
+ function quotaAll(subs, cls = "", max = Infinity) {
+   if (subs.length < 2) return null;
+-  const all = mergeQuotas(subs);
++  // Remote subscriptions with several accounts and per-pool percentages.
++  // Leave the tray, the table, balances, and the other providers as they are.
++  const compact = !cls && subs.length >= 4 && subs.every(q => q.from && q.kind === "subscription") &&
++    subs.some(q => q.windows?.some(w => w.pool && Number.isFinite(w.used) && !w.limit));
++  const all = mergeQuotas(subs, Date.now(), compact);
+   if (all.accounts < 2 || !all.windows.length) return null;
+   const box = el("div", "quota-all" + (cls ? " " + cls : ""));
+   const lead = el("span", "quota-all-head", t("All {n} accounts", { n: subs.length }));
+   lead.title = t("These accounts' windows together: amounts of one unit are added up; a window said only as a share is the mean of the accounts on one plan, which have the same allowance. Each account is below.");
+-  const p = subs[0].provider, open = !quotaAllFolded(p);
++  const p = subs[0].provider, open = !quotaAllFolded(p, compact);
++  if (compact) box.dataset.compactPool = "";
+   const fold = el("button", "quota-acct-fold quota-all-fold");
+   fold.type = "button";
+   fold.append(svg(CHEV, 11, 1.6));
+   fold.setAttribute("aria-expanded", String(open));
++  fold.setAttribute("aria-label", t(open ? "Fold" : "Unfold") + " · " + lead.textContent);
+   fold.title = t(open ? "Fold" : "Unfold");
+   box.dataset.fold = p;
+   box.append(lead, fold);
+@@ -102,7 +117,7 @@ function quotaAll(subs, cls = "", max = Infinity) {
+     // text being selected in it is not a click on it
+     if (String(getSelection()).trim() && box.contains(getSelection().anchorNode)) return;
+     const had = document.activeElement === fold;
+-    setQuotaAllFolded(p, open);
++    setQuotaAllFolded(p, open, compact);
+     if (had) document.querySelector(`.quota-all[data-fold="${CSS.escape(p)}"] .quota-all-fold`)?.focus(NO_SCROLL);
+     if (mode !== "panel") backToReader($("#view-usage"));
+   };
+@@ -128,6 +143,26 @@ function quotaAll(subs, cls = "", max = Infinity) {
+       w.runsOut && t("The first of them expires {when}", { when: resetClock(new Date(w.runsOutAt)) }),
+       w.runsOut && t("Each account says only its soonest batch; later ones within the week aren't counted, so at least this much expires"),
+       w.tiers && "\n" + tiersText(w));
++    if (compact && w.low) {
++      const note = el("span", "quota-pool-meta", t("{read}/{all} readings", { read: w.accounts, all: subs.length }));
++      if (w.cachedAt != null) note.append(" · " + t("Oldest cached reading: {when}", { when: new Date(w.cachedAt).toLocaleString(lang, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", ...hourClock() }) }));
++      item.append(note);
++      const low = el("button", "text quota-pool-low", t("Lowest remaining: {n}", { n: countFormat.format(100 - w.low.used) + "%" }));
++      low.type = "button";
++      low.title = t("Show this account in full");
++      low.onclick = (e) => {
++        e.stopPropagation();
++        quotaFocus = trayCardID(w.low.q);
++        quotaFocusUntil = performance.now() + 5000;
++        setQuotaAllFolded(p, false, compact);
++        setUsageAccts([w.low.q], true);
++        requestAnimationFrame(() => {
++          const target = $("#subscriptionUsage").querySelector(`[data-card="${CSS.escape(trayCardID(w.low.q))}"] .quota-acct-fold`);
++          target?.focus(NO_SCROLL);
++        });
++      };
++      item.append(low);
++    }
+     box.append(item);
+   }
+   if (all.unknown) {
+@@ -138,14 +173,31 @@ function quotaAll(subs, cls = "", max = Infinity) {
+   return box;
+ }
+ // read on first use: loading this file touches nothing of app.js's
+-let allFolded;
++let allFolded, allExpanded;
+ const allFolds = () => (allFolded ||= new Set(kept("usageAllFolded", [])));
+-globalThis.addEventListener?.("storage", (e) => { if (e.key === "magpie.usageAllFolded") { allFolded = null; renderQuotas(); } });
+-const quotaAllFolded = (p) => allFolds().has(p);
+-// setQuotaAllFolded: true when it changed
+-function setQuotaAllFolded(p, fold) {
+-  if (fold === allFolds().has(p)) return false;
+-  if (fold) allFolded.add(p); else allFolded.delete(p);
++// Old builds tracked folded ids only. An existing empty array could mean the
++// reader explicitly opened a card. Preserve that choice on upgrade.
++function poolExpanded() {
++  if (!allExpanded) {
++    const hadPreferences = !kept("usageAllFolded", [null]).includes(null) ||
++      kept("usageOpen", []).length || Object.keys(kept("usageAccounts", {})).length || kept("usageAcctsAll", []).length;
++    allExpanded = new Set(kept("usagePoolExpanded", hadPreferences ? ["*"] : []));
++  }
++  return allExpanded;
++}
++globalThis.addEventListener?.("storage", (e) => {
++  if (e.key === "magpie.usageAllFolded" || e.key === "magpie.usagePoolExpanded") {
++    allFolded = allExpanded = null;
++    renderQuotas();
++  }
++});
++const quotaAllFolded = (p, compact = false) => allFolds().has(p) || (compact && !poolExpanded().has("*") && !poolExpanded().has(p));
++function setQuotaAllFolded(p, fold, compact = false) {
++  if (fold === quotaAllFolded(p, compact)) return false;
++  const expanded = poolExpanded();
++  if (fold) { allFolded.add(p); expanded.delete(p); }
++  else { allFolded.delete(p); if (compact) expanded.add(p); }
++  keep("usagePoolExpanded", [...expanded]);
+   keep("usageAllFolded", [...allFolded]);
+   renderQuotas();
+   return true;
+diff --git a/internal/gui/tests/usage-all-fold.test.cjs b/internal/gui/tests/usage-all-fold.test.cjs
+index 339c5dc..875476d 100644
+--- a/internal/gui/tests/usage-all-fold.test.cjs
++++ b/internal/gui/tests/usage-all-fold.test.cjs
+@@ -26,7 +26,7 @@ const claude = (user, five) => ({ provider: "claude", name: "Claude", kind: "sub
+ const quotas = () => [codex("a@example.com", 30, 12), codex("b@example.com", 6, 10), claude("m1@example.com", 30), claude("m2@example.com", 70),
+   ...["kimi", "glm", "minimax"].map((id) => ({ provider: id, name: id, kind: "subscription", icon: "generic", windows: [{ name: "Weekly", used: 10 }] }))];
+ 
+-function serve(lang, tray) {
++function serve(lang, tray, cards) {
+   const settings = { theme: "light", lang, tray, quotaLeft: false, currency: "usd", usageOrder: ["kimi", "glm", "minimax", "codex", "claude"] };
+   return async (route) => {
+     const url = new URL(route.request().url());
+@@ -36,7 +36,7 @@ function serve(lang, tray) {
+     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings });
+     if (url.pathname === "/api/settings") return json(settings);
+     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true, url: "http://127.0.0.1:3999" } });
+-    if (url.pathname === "/api/usage/quotas") return json(quotas());
++    if (url.pathname === "/api/usage/quotas") return json(cards());
+     if (url.pathname === "/api/plugins") return json({ plugins: [] });
+     if (url.pathname === "/api/gateway/trace") {
+       if (url.searchParams.get("wait")) return new Promise(() => {});
+@@ -77,14 +77,14 @@ const shot = async (page, name) => {
+   await page.screenshot({ path: path.join(process.env.SHOTS, name + ".png") });
+ };
+ 
+-async function open(browser, lang, tray, url, width, height) {
++async function open(browser, lang, tray, url, width, height, cards = quotas) {
+   const context = await browser.newContext({ viewport: { width, height }, reducedMotion: "reduce" });
+   const page = await context.newPage();
+   page.setDefaultTimeout(8000);
+   page.setDefaultNavigationTimeout(60000);
+   const errors = [];
+   page.on("pageerror", (e) => errors.push(e.message));
+-  await page.route("**/*", serve(lang, tray));
++  await page.route("**/*", serve(lang, tray, cards));
+   await page.addInitScript(() => { try { if (!sessionStorage.getItem("set")) { localStorage.clear(); localStorage.setItem("magpie.quotaRange", "off"); sessionStorage.setItem("set", "1"); } } catch {} });
+   await page.goto(url);
+   return { page, errors };
+@@ -181,3 +181,46 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
+     });
+   }
+ }
++
++for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
++  test(`${engine}: shared quota pool keeps coverage, cache time and the lowest account in a folded card`, async (t) => {
++    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
++    t.after(() => browser.close());
++    const provider = "remote/fixture", stamp = iso(now - 3 * 3600e3);
++    const users = ["one", "two", "three", "four"];
++    const cards = () => users.map((user, n) => ({
++      provider, name: "Remote pool", user, from: "remote", kind: "subscription", plan: "Pro",
++      asOf: stamp, windows: [{ name: "7 days", pool: "Gemini", used: [100, 10, 60, 20][n],
++        resetsAt: iso(n === 0 ? now - 3600e3 : now + 86400e3) }],
++    }));
++    const { page, errors } = await open(browser, "en", "window", "http://magpie.test/?view=usage", 440, 650, cards);
++    const card = page.locator('#subscriptionUsage [data-key="remote/fixture"]');
++    const fold = card.locator(".quota-all-fold");
++    await fold.waitFor();
++    assert.equal(await fold.getAttribute("aria-expanded"), "false");
++    assert.equal(await card.locator(".subscription-acct").count(), 0);
++    assert.match(await card.locator(".quota-pool-meta").innerText(), /3\/4 readings.*Oldest cached reading/);
++    const low = card.getByRole("button", { name: "Lowest remaining: 40%" });
++    await low.press("Enter");
++    const target = card.locator('[data-card="remote/fixture|three"] .quota-acct-fold');
++    await target.waitFor();
++    assert.equal(await target.getAttribute("aria-expanded"), "true");
++    assert.equal(await fold.getAttribute("aria-expanded"), "true");
++    await page.reload();
++    await fold.waitFor();
++    assert.equal(await fold.getAttribute("aria-expanded"), "true", "explicit expansion survives reload");
++    await fold.click();
++    assert.equal(await fold.getAttribute("aria-expanded"), "false");
++    assert.deepEqual(await fits(page, ".quota-all"), []);
++    // An older install has no 'expanded' flag: a recorded empty folded set
++    // can mean this pool was explicitly opened. Keep that older choice.
++    await page.evaluate(() => {
++      localStorage.removeItem("magpie.usagePoolExpanded");
++      localStorage.setItem("magpie.usageAllFolded", "[]");
++    });
++    await page.reload();
++    await fold.waitFor();
++    assert.equal(await fold.getAttribute("aria-expanded"), "true");
++    assert.deepEqual(errors, []);
++  });
++}

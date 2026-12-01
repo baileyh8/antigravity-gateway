@@ -33,10 +33,13 @@ python3 plugins/magpie/tests/run.py /absolute/path/to/official-magpie
 
 回环脚本只用合成凭据和回环代理，禁止外部网络；真实 Google 验收另行在授权 VPS 的隔离 HOME 执行。通过单元测试、通过真实请求与发布安装包是分别核对的步骤。
 
-## 管理页布局
 
-本版未改变紧凑卡片样式。以下图片来自 0.1.0 的合成账号布局验收；不代表本轮真实账号或原生账本。
+## 0.3.0 管理页与图片目录验收
 
-![三列账号卡片](screenshots/accounts-desktop.png)
+- 在带有 `sandbox allow-scripts` 的隔离页面中加载正式 HTML、ES 模块和实际插件管理 API。合成账号用于排版验证，账号、模型、出口、看板、用量与日志页面均可打开。四档测试模型展示文本与图片输入，查看单条日志能读到首字时间。
+- 实际 Magpie 宿主的隔离回环通过，40 次合成上游调用。目录区分图片输入与纯文本模型；测试 PNG 通过 Chat Completions 传给 provider 后字节摘要一致，签名工具回执也通过。
+- 1,025 项网关测试在并行度 2 下通过。账号绑定、保留额度与原生按池记账继续工作。宿主原生卡布局是独立的可选界面补丁，参见[说明](../../docs/magpie-native-quota/README.md)。
 
-[手机账号页](screenshots/accounts-mobile.png)
+![正式管理页的合成账号截图](screenshots/accounts-desktop.png)
+
+[手机账号页](screenshots/accounts-mobile.png) · [用量页](screenshots/usage-desktop.png)

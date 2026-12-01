@@ -102,8 +102,10 @@ test("installed runtime isolates its store and authenticates management; importe
   const entry = runtime.pool.entries.get("fixture");
   entry.provider.modelCatalog = () => ["gemini-fixture"];
   runtime.pool.recordModelCatalog(entry, ["gemini-fixture"]);
-  entry.provider.send = async () => ({ text: "OK", toolCalls: [],
-    usage: { input_tokens: 10, output_tokens: 2, cache_read_tokens: 4, total_tokens: 12 } });
+  entry.provider.send = async (_normalized,_model,opts) => {
+    opts.onDelta("OK",{text:"OK"});
+    return {text:"OK", toolCalls:[], usage:{input_tokens:10,output_tokens:2,cache_read_tokens:4,total_tokens:12}};
+  };
   const provider = createMagpieProvider(async () => runtime, []);
   const loader = await provider.auth.loader(async () => poolLogin());
   const reply = await loader.fetch(loader.baseURL + "/chat/completions", {
@@ -117,4 +119,22 @@ test("installed runtime isolates its store and authenticates management; importe
   assert.equal(rows.length, 1);
   assert.equal(rows[0].account, "fixture");
   assert.equal(rows[0].output, 2);
+  assert.ok(Number.isFinite(rows[0].ttftMs) && rows[0].ttftMs >= 0 && rows[0].ttftMs <= rows[0].latencyMs);
+  const report = await (await request("logs/activity?days=1&account=fixture")).json();
+  assert.equal(report.data.items[0].accountLabel,"fixture@example.invalid");
+  assert.equal(report.data.summary.accounts[0].name,"fixture@example.invalid");
+  assert.equal(report.data.summary.totals.ttftSamples,1);
+  entry.provider.send = async (_request,_model,opts) => {
+    opts.onDelta("replayed prefix");
+    opts.onDelta("private thought",{text:"private thought",thought:true});
+    return {text:"buffered without timing",toolCalls:[],usage:{}};
+  };
+  const buffered=await loader.fetch(loader.baseURL+"/chat/completions", {
+    method:"POST",body:JSON.stringify({model:"gemini-fixture",messages:[{role:"user",content:"buffered"}]})
+  });
+  assert.equal(buffered.status,200);
+  const latest=await (await request("logs/activity?days=1&until="+Date.now())).json();
+  assert.equal(latest.data.summary.totals.requests,2);
+  assert.equal(latest.data.summary.totals.ttftSamples,1);
+  assert.equal(latest.data.items[0].ttftMs,null);
 });

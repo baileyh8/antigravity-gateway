@@ -3,7 +3,42 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { isIP } = require("node:net");
 const { handleAdminRequest, safeEqual } = require("../../src/admin-api");
+
+// Read what the fixed-exit discovery cache already knows. A dashboard view must
+// not probe Google, and one account's larger limit must not represent the pool.
+function modelInventory(runtime) {
+  const models = new Map();
+  for (const entry of runtime.pool.entries.values()) {
+    if (entry.account.enabled === false || !runtime.pool.isAccountHealthy(entry) ||
+        !runtime.proxies.boundProxy(entry.account.id)) continue;
+    for (const id of entry.supportedModels || []) {
+      const info = entry.provider.modelInfo?.(id) || {};
+      const item = models.get(id) || { id, images: true };
+      const images = typeof info.supportsImages === "boolean" ? info.supportsImages :
+        Object.entries(info.supportedMimeTypes || {}).some(([type, yes]) =>
+          yes === true && type.toLowerCase().startsWith("image/"));
+      item.images &&= images;
+      for (const [field, limit] of [["contextWindow", info.maxTokens], ["maxOutputTokens", info.maxOutputTokens]]) {
+        if (Number.isFinite(limit) && limit > 0) item[field] = Math.min(item[field] || limit, limit);
+      }
+      models.set(id, item);
+    }
+  }
+  return Array.from(models.values(), item => {
+    const overrides = runtime.modelSettings.get(item.id);
+    return { ...item, ...overrides, enabled: overrides.enabled !== false,
+      overrides, inputTypes: item.images ? ["文本", "图片"] : ["文本"] };
+  }).sort((a,b) => a.id.localeCompare(b.id));
+}
+
+const UI_FILES = new Map(
+  ["console", "manage-pages", "metrics-pages"].flatMap(name => [
+    ["/" + name + ".js", "text/javascript; charset=utf-8"],
+    ["/" + name + ".css", "text/css; charset=utf-8"],
+  ])
+);
 
 async function startManagement(runtime, { port = 19879 } = {}) {
   if (runtime.management) return runtime.management;
@@ -43,6 +78,7 @@ async function startManagement(runtime, { port = 19879 } = {}) {
     }),
     modelDiscovery: () => ({ stale: false }),
   };
+  const publicIpChecks = new WeakMap();
   const server = http.createServer(async (req, res) => {
     try {
       const expectedHost = "127.0.0.1:" + server.address().port;
@@ -76,6 +112,15 @@ async function startManagement(runtime, { port = 19879 } = {}) {
         // No CORS on bootstrap. An unrelated website cannot read this token.
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(html.replace("__AGY_TOKEN__", token));
+        return;
+      }
+      const asset = UI_FILES.get(url.pathname);
+      if (asset && req.method === "GET") {
+        // Module scripts requested by Magpie's sandbox have an opaque origin.
+        // These files contain UI code only. Bootstrap and API tokens are never assets.
+        if (req.headers.origin === "null") res.setHeader("Access-Control-Allow-Origin", "null");
+        res.writeHead(200, { "Content-Type": asset });
+        res.end(fs.readFileSync(path.join(__dirname, "ui", url.pathname.slice(1))));
         return;
       }
       if (!safeEqual(req.headers["x-agy-admin-token"], token)) {
@@ -131,6 +176,41 @@ async function startManagement(runtime, { port = 19879 } = {}) {
         res
           .writeHead(200, { "Content-Type": "application/json" })
           .end(JSON.stringify({ ok: true, data: { refreshed: true } }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/_admin/v1/plugin/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, data: { items: modelInventory(runtime) } }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/_admin/v1/plugin/proxies") {
+        const snapshot = runtime.proxies.snapshot();
+        const checks = new Map(runtime.proxies.state.proxies.map(p => [p.id, publicIpChecks.get(p)]));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, data: { ...snapshot, proxies: snapshot.proxies.map(p =>
+          ({ ...p, publicIpCheck: checks.get(p.id) || null })) } }));
+        return;
+      }
+      const ipCheck = /^\/_admin\/v1\/plugin\/proxies\/([a-zA-Z0-9_-]+)\/ip$/.exec(url.pathname);
+      if (ipCheck && req.method === "POST") {
+        const proxy = runtime.proxies.state.proxies.find(p => p.id === ipCheck[1]);
+        if (!proxy) {
+          res.writeHead(404).end(JSON.stringify({ok:false, error:{message:"出口已删除"}}));
+          return;
+        }
+        const response = await runtime.proxies.via(proxy, "https://api64.ipify.org", {
+          signal: AbortSignal.timeout(8000), redirect: "error" });
+        let ip = "";
+        if (!response.ok) { await response.body?.cancel(); throw Error("ip probe failed"); }
+        for await (const chunk of response.body) {
+          if (ip.length + chunk.length > 64) throw Error("unexpected public IP response");
+          ip += Buffer.from(chunk).toString("ascii");
+        }
+        ip = ip.trim();
+        if (!isIP(ip)) throw Error("invalid public IP response");
+        const result = {ip, checkedAt:new Date().toISOString()};
+        publicIpChecks.set(proxy, result);
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ok:true,data:result}));
         return;
       }
       // Key authorization and OAuth UI are owned by Magpie. Core management is shared.
