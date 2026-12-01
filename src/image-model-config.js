@@ -3,6 +3,7 @@
 const CAPTURED_IMAGE_MODEL = 'gemini-3.1-flash-image';
 const DEFAULT_IMAGE_MODEL = String(process.env.ANTIGRAVITY_IMAGE_MODEL || '').trim() || CAPTURED_IMAGE_MODEL;
 const IMAGE_MODEL_ALIASES = Object.freeze({ 'gpt-image-1': CAPTURED_IMAGE_MODEL });
+const IMAGE_ASPECT_RATIOS = Object.freeze(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9']);
 
 class ImageModelError extends Error {
   constructor(model) {
@@ -27,5 +28,5 @@ function assertImageModel(model, discovered = []) {
   return model;
 }
 
-module.exports = { CAPTURED_IMAGE_MODEL, DEFAULT_IMAGE_MODEL, IMAGE_MODEL_ALIASES,
+module.exports = { CAPTURED_IMAGE_MODEL, DEFAULT_IMAGE_MODEL, IMAGE_MODEL_ALIASES, IMAGE_ASPECT_RATIOS,
   ImageModelError, imageModelName, assertImageModel };

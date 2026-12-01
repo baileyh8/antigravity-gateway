@@ -43,3 +43,16 @@ python3 plugins/magpie/tests/run.py /absolute/path/to/official-magpie
 ![正式管理页的合成账号截图](screenshots/accounts-desktop.png)
 
 [手机账号页](screenshots/accounts-mobile.png) · [用量页](screenshots/usage-desktop.png)
+
+## 0.4.0 生图与视频输入验收
+
+- 1,029 项 Node 测试通过。覆盖仅出现在上游专用生图目录的模型、撤权、模型停用、排队期间停用、固定出口、首次 429 和格式校验。
+- 使用三组 macOS Magpie 组合进行隔离双跳回归，服务端为官方 0.1.5159 或 0.1.5231，连接端为官方 0.1.5159 或补丁版 0.1.5159。每组 12 次回环请求。文生图与参考图编辑均返回预期图片，Chat 两种视频格式、Responses 和 Messages 的 MP4 字节均与原文件匹配。只授权对话的密钥无法生图。
+- 在管理页沙箱打开模型列表，四档测试对话模型显示视频输入，生图行可直接打开专用接口详情。
+- 真实出图单次 200，返回可解码的 1024 × 1024 JPEG。参考图编辑的验证使用回环夹具。
+
+在 macOS 上可用以下命令单独复验双跳媒体传输，调用两个隔离的 Magpie 进程及本地合成上游。
+
+```sh
+python3 plugins/magpie/tests/native_media.py /absolute/path/to/magpie
+```

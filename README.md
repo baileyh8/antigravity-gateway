@@ -45,7 +45,7 @@
 
 ## 中文
 
-Magpie 内嵌插件 0.3.0 提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。池入口负责调用，真实账号分别展示额度，账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
+Magpie 内嵌插件 0.4.0 提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。Hydrogen 可接收视频附件，AGY 生图从 Magpie 的图像模型目录调用。池入口负责调用，真实账号分别展示额度，账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
 
 ### 简介与核心能力
 
@@ -468,7 +468,7 @@ npm uninstall --global antigravity-gateway
 
 ## English
 
-The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Version 0.3.0 uses standard provider APIs without host patches and keeps official Magpie updates. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
+The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Version 0.4.0 uses standard provider APIs without host patches and keeps official Magpie updates. The model catalog exposes supported video inputs and a dedicated AGY image generator. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
 
 ### Overview & key capabilities
 

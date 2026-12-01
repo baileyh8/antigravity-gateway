@@ -115,25 +115,45 @@ test('pool catalog unions granted models through bound exits and discards revoke
   f.proxy.bind('c',null);
   const provider=createMagpieProvider(async()=>({pool:f.pool,proxies:f.proxy}),[]);
   assert.deepEqual(await provider.provider.models(null,{auth:poolLogin()}),{
-    [model]:{name:model,limit:{context:650000,output:8192},capabilities:{input:{text:true,image:false}}}
+    [model]:{name:model,limit:{context:650000,output:8192},capabilities:{input:{text:true,image:false,video:false}}}
   });
   f.pool.entries.get('b').provider.listModels=async()=>{f.pool.updateAccount('a',{enabled:false});return []};
   assert.deepEqual(await provider.provider.models(null,{auth:poolLogin()}),{});
 });
 
-test('the public plugin hook declares image input only when every routable grant supports it', async t => {
+test('the public plugin hook declares image and video only from the common capabilities of routable grants', async t => {
   const f = fixture(t);
   const metadata = {
-    a: { supportsImages: true },
-    b: { supportedMimeTypes: { 'image/jpeg': true } },
-    c: { supportsImages: false, supportedMimeTypes: { 'image/png': true } }
+    a: { supportsImages: true, supportsVideo: true },
+    b: { supportedMimeTypes: { 'image/jpeg': true, 'VIDEO/MP4': true } },
+    c: { supportsImages: false, supportsVideo: false, supportedMimeTypes: { 'image/png': true, 'video/mp4': true } }
   };
   for (const [id, entry] of f.pool.entries) entry.provider.modelInfo = () => metadata[id];
   const provider = createMagpieProvider(async () => ({ pool: f.pool, proxies: f.proxy }), []);
   const caps = async () => (await provider.provider.models(null, { auth: poolLogin() }))[model].capabilities;
-  assert.deepEqual(await caps(), { input: { text: true, image: false } });
+  assert.deepEqual(await caps(), { input: { text: true, image: false, video: false } });
   f.proxy.bind('c', null);
-  assert.deepEqual(await caps(), { input: { text: true, image: true } });
+  assert.deepEqual(await caps(), { input: { text: true, image: true, video: true } });
+  metadata.a = {supportsImages: true, supportedMimeTypes: { 'video/mp4': false, 'video/text/timestamp': true }};
+  assert.deepEqual(await caps(), { input: { text: true, image: true, video: false } });
   metadata.a = {};
-  assert.deepEqual(await caps(), { input: { text: true, image: false } });
+  assert.deepEqual(await caps(), { input: { text: true, image: false, video: false } });
+});
+
+test('video dispatch uses a grant supporting every included video MIME and rejects incompatible input before sending', async t => {
+  const f = fixture(t);
+  const metadata = {
+    a: { supportedMimeTypes: { 'video/mp4': true, 'video/webm': true } },
+    b: { supportsVideo: false, supportedMimeTypes: { 'video/mp4': true } },
+    c: { supportsVideo: true, supportedMimeTypes: { 'video/webm': true, 'video/mp4': false } },
+  };
+  for (const [id, entry] of f.pool.entries) entry.provider.modelInfo = () => metadata[id];
+  const send = (parts) => f.router.dispatch(async () => poolLogin(), {}, { messages: [{ role: 'user', parts }] }, model);
+  const mp4 = { type:'media', mediaType:'video/mp4', data:'Zg==' };
+  const webm = { type:'media', mediaType:'video/webm', data:'Zg==' };
+  assert.equal((await send([webm])).accountId, 'c');
+  assert.equal((await send([webm, { type:'tool_result', media:[mp4] }])).accountId, 'a');
+  f.pool.updateAccount('a', { enabled:false });
+  await assert.rejects(send([mp4]), {status:400, code:'unsupported_video_input'});
+  assert.deepEqual(f.visits, ['c','a']);
 });

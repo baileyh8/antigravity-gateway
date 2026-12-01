@@ -4,22 +4,26 @@ AGY 的第二种安装方式。插件在 Magpie 的 Bun 宿主中直接运行 AG
 
 本项目基于 **[LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway)** 的分支方向发展。感谢 LeeFeee 的原始实现和持续维护；原作者的 MIT 版权与许可随包保留。
 
-## 管理界面与图片输入
+## 管理界面与媒体模型
 
 在 Magpie 左侧打开 AGY，六个页面读取插件内的账号、绑定、模型、计量和日志。账号开关、额度、固定出口在同一张卡上；用量可按模型和执行账号查看。原生用量页仍由 Magpie 渲染，插件提供原生周期名称。旧窗口改名后，按名称匹配的历史趋势可能从新采样点开始。
 
-模型目录按账号池共同支持的能力声明图片输入。图像生成由宿主独立的生图目录管理。插件安装与升级不修改宿主更新设置。
+在 **AGY → 模型** 查看各档的输入类型。支持视频的 Hydrogen 接受带 MIME 的视频附件。通过 Chat API 提交 MP4 时，内容块用 `video_url`，值为 `{"url":"data:video/mp4;base64,…"}`。通过 Magpie Responses 提交时使用 `input_file`，提供 `filename` 与带 MIME 的 `file_data`。用实际文件的完整 Base64 替换省略号。
+
+在同一页启用 `gemini-3.1-flash-image` 后刷新供应商目录。具备生图授权的已绑定账号可在 Magpie 的生图入口调用这个模型。外部调用方从 `GET /v1/models?kind=image` 读取完整模型 ID，并将它作为 `model` 提交到 `POST /v1/images/generations`。每次传一条 `prompt`、`n: 1`；需要图片字节时设 `response_format: "b64_json"`。账号级权限、模型启停和实际出口在派发时再次检查。
+
+参考图编辑使用 `POST /v1/images/edits` 的 multipart 表单，单张参考图填 `image`，多张填 `image[]`。支持最多三张 PNG、JPEG 或 WebP，按原始字节提交。尺寸按宽高比传递，支持 1:1、2:3、3:2、3:4、4:3、9:16、16:9。例如 `1536x1024` 对应 3:2，实际像素由模型决定。质量、背景和文件格式使用模型默认值。
 
 ## 安装
 
-插件 `magpie-agy-embedded 0.3.0` 使用 Magpie 的标准 Provider 接口。安装插件无需选号补丁或独立更新器，沿用宿主已有的更新设置。原生用量页的紧凑展示另见[可选宿主界面补丁](../../docs/magpie-native-quota/README.md)。
+插件 `magpie-agy-embedded 0.4.0` 使用 Magpie 的标准 Provider 接口。安装插件无需选号补丁或独立更新器，沿用宿主已有的更新设置。原生用量页的紧凑展示另见[可选宿主界面补丁](../../docs/magpie-native-quota/README.md)。
 
-- 下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.3.0.tgz`，核对同页 `SHA256SUMS`。
+- 下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.4.0.tgz`，核对同页 `SHA256SUMS`。
 - 安装 Bun 1.3+，本次验收使用 1.3.13；原生传输资源及生产依赖随插件分发。
 - 新账号 Google OAuth 授权需安装官方 `agy`，插件从其安装文件发现登录配置；也可用插件选项 `agyPath` 指定安装路径。生成请求由插件自身发送。
 
 ```sh
-tar -xzf magpie-agy-embedded-0.3.0.tgz
+tar -xzf magpie-agy-embedded-0.4.0.tgz
 magpie plugin add "$PWD/package"
 magpie plugin options "$PWD/package" '{"port":19879}'
 magpie web --gateway
@@ -59,7 +63,7 @@ Magpie 先验证调用方对池入口和模型的授权。客户端会话标识�
 
 ## 从 0.1.0 升级与回滚
 
-先备份插件数据目录和 Magpie 配置，保留原插件安装包。用 0.3.0 替换插件安装路径并重新加载，再用官方 Magpie 启动。已有真实账号引用自动变为额度身份，Google 凭据和出口无需迁移；需额外启用池入口并刷新模型。
+先备份插件数据目录和 Magpie 配置，保留原插件安装包。用 0.4.0 替换插件安装路径并重新加载，再用官方 Magpie 启动。已有真实账号引用自动变为额度身份，Google 凭据和出口无需迁移；需额外启用池入口并刷新模型。
 
 原来只授权单账号的调用方 Key 不会被静默改成全池权限，需要由管理员重新授权 **AGY 账号池**。老的账号点名请求会被拒绝。历史原生用量记录仍保留原账号，新调用记到池入口，插件账本继续记录实际账号。
 
@@ -78,7 +82,9 @@ node scripts/build-magpie-plugin.js /absolute/path/to/new-staging-directory
 
 ## English
 
-AGY 0.3.0 is an embedded Magpie provider: Google grants, fixed exits, discovery, quota-aware admission and generation run inside its Bun host. No separately deployed AGY gateway is required. It uses standard provider APIs, without a required host patch or a custom updater. Keep Magpie's normal automatic updates. Bun 1.3+ is required; native helpers and production dependencies ship with the plugin. New OAuth sign-ins discover login metadata from an installed official `agy` binary or the `agyPath` option.
+AGY 0.4.0 is an embedded Magpie provider: Google grants, fixed exits, discovery, quota-aware admission and generation run inside its Bun host. No separately deployed AGY gateway is required. It uses standard provider APIs, without a required host patch or a custom updater. Keep Magpie's normal automatic updates. Bun 1.3+ is required; native helpers and production dependencies ship with the plugin. New OAuth sign-ins discover login metadata from an installed official `agy` binary or the `agyPath` option.
+
+Hydrogen video inputs use a Chat `video_url` part or a Responses `input_file` containing the video data URL. Enable the granted image model in AGY’s model settings and refresh the provider. Select it in Magpie’s image generator or request its exact ID from `GET /v1/models?kind=image` and send a prompt to `POST /v1/images/generations`.
 
 Extract the release package and run `magpie plugin add "$PWD/package"`. Set options with `magpie plugin options`, start Magpie, and choose **启用 AGY 账号池（调用入口）** under AGY sign-in (`magpie plugin login agyembedded 3`). Create a fixed proxy in the AGY page, then sign in through Google OAuth or import and link an existing account. Refresh models after adding accounts. The pool is the only generation identity; individual account references show native quota windows but publish no models and cannot generate.
 

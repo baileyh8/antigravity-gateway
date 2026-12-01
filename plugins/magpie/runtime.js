@@ -113,7 +113,7 @@ async function createRuntime(options = {}) {
     });
     quota = new QuotaManager({ configDir, accountPool: pool });
     pool.quotaManager = quota;
-    const routing = createPoolDispatch(pool, proxies);
+    const routing = createPoolDispatch(pool, proxies, modelSettings);
     const dispatch = routing.dispatch;
     routing.dispatch = async (
       getAuth,
@@ -130,7 +130,7 @@ async function createRuntime(options = {}) {
       const row = log.createContext(
         {
           method: "POST",
-          url: "/v1/chat/completions",
+          url: opts.imagePath || "/v1/chat/completions",
           headers: Object.fromEntries(new Headers(headers)),
           socket: {},
         },
@@ -138,35 +138,38 @@ async function createRuntime(options = {}) {
       );
       if (Number.isFinite(opts.startedAt)) row.at = opts.startedAt;
       row.model = model;
-      row.stream = normalized.stream;
+      row.stream = normalized.stream === true;
       usage.recordClientRequest();
       return runRequestLog(row, async () => {
         try {
-          const defaults = modelSettings.get(model);
-          const withDefaults = {
-            ...normalized,
-            generationConfig: {
-              ...normalized.generationConfig,
-              ...(normalized.generationConfig?.temperature == null &&
-              defaults.defaultTemperature != null
-                ? { temperature: defaults.defaultTemperature }
-                : {}),
-              ...(normalized.generationConfig?.maxOutputTokens == null &&
-              defaults.defaultMaxTokens != null
-                ? { maxOutputTokens: defaults.defaultMaxTokens }
-                : {}),
-            },
-          };
-          const resolved = await media.resolveNormalized(withDefaults, {
-            scope: "magpie",
-            signal: opts.signal,
-          });
-          const prepared = prepareNativeMultimodal(resolved);
+          let upstreamRequest = normalized;
+          if (!opts.imagePath) {
+            const defaults = modelSettings.get(model);
+            const withDefaults = {
+              ...normalized,
+              generationConfig: {
+                ...normalized.generationConfig,
+                ...(normalized.generationConfig?.temperature == null &&
+                defaults.defaultTemperature != null
+                  ? { temperature: defaults.defaultTemperature }
+                  : {}),
+                ...(normalized.generationConfig?.maxOutputTokens == null &&
+                defaults.defaultMaxTokens != null
+                  ? { maxOutputTokens: defaults.defaultMaxTokens }
+                  : {}),
+              },
+            };
+            const resolved = await media.resolveNormalized(withDefaults, {
+              scope: "magpie",
+              signal: opts.signal,
+            });
+            upstreamRequest = prepareNativeMultimodal(resolved).normalized;
+          }
           const session = new Headers(headers).get("x-magpie-session") || "";
           const result = await dispatch(
             getAuth,
             headers,
-            prepared.normalized,
+            upstreamRequest,
             model,
             {
               ...opts,

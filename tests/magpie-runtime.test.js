@@ -101,8 +101,16 @@ test("installed runtime isolates its store and authenticates management; importe
   runtime.pool.updateAccount("fixture", { enabled: true });
   const entry = runtime.pool.entries.get("fixture");
   entry.provider.modelCatalog = () => ["gemini-fixture"];
+  entry.provider.modelInfo = () => ({ supportsImages: false, supportedMimeTypes: { "video/mp4": true } });
   runtime.pool.recordModelCatalog(entry, ["gemini-fixture"]);
-  entry.provider.send = async (_normalized,_model,opts) => {
+  const inventory = (await (await request("plugin/models")).json()).data.items;
+  assert.deepEqual(inventory.find(m => m.id === "gemini-fixture").inputTypes, ["文本", "视频"]);
+  const mp4 = fs.readFileSync(path.join(__dirname, "../plugins/magpie/tests/two-frames.mp4"));
+  entry.provider.send = async (normalized,_model,opts) => {
+    const media = normalized.messages[0].parts.filter(part => part.type === "media");
+    assert.equal(media.length, 1);
+    assert.equal(media[0].mediaType, "video/mp4");
+    assert.deepEqual(Buffer.from(media[0].data, "base64"), mp4);
     opts.onDelta("OK",{text:"OK"});
     return {text:"OK", toolCalls:[], usage:{input_tokens:10,output_tokens:2,cache_read_tokens:4,total_tokens:12}};
   };
@@ -110,7 +118,9 @@ test("installed runtime isolates its store and authenticates management; importe
   const loader = await provider.auth.loader(async () => poolLogin());
   const reply = await loader.fetch(loader.baseURL + "/chat/completions", {
     method: "POST", headers: { "content-type": "application/json", "x-magpie-session": "fixture-session" },
-    body: JSON.stringify({ model: "gemini-fixture", messages: [{ role: "user", content: "fixture" }] }),
+    body: JSON.stringify({ model: "gemini-fixture", messages: [{ role: "user", content: [
+      { type: "text", text: "fixture" }, { type: "video_url", video_url: { url: "data:video/mp4;base64," + mp4.toString("base64") } },
+    ] }] }),
   });
   assert.equal(reply.status, 200);
   assert.equal((await reply.json()).choices[0].message.content, "OK");

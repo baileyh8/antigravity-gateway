@@ -243,6 +243,11 @@ async function renderAccounts(ui,root) {
 
 const count = n => Number.isFinite(n) ? fmt.format(n) : '—';
 function modelSettings(ui,m) {
+  if(m.kind==='image'){
+    ui.panel('生图模型',kv('模型 ID',m.id),kv('生成入口','/v1/images/generations'),
+      kv('输入类型',m.inputTypes.join('、')),kv('输出类型','图片'));
+    return;
+  }
   const limit=input('number',m.defaultMaxTokens);
   limit.min='1';limit.max=String(m.maxOutputTokens || 1000000);limit.step='1';limit.placeholder='继承上游默认';
   const temperature=input('number',m.defaultTemperature);
@@ -272,9 +277,11 @@ async function renderModels(ui,root) {
         await ui.api('models/'+enc(m.id),{enabled:!m.enabled},'PATCH');
         if(ui.current())await ui.reload();
       });
-      return [m.id,m.inputTypes.join('、'),count(m.contextWindow),count(m.maxOutputTokens),on,action(ui,'设置',()=>modelSettings(ui,m),'mg-link')];
+      const image=m.kind==='image';
+      return [m.id,image?'生图':'对话',m.inputTypes.join('、'),count(m.contextWindow),
+        image?'图片':count(m.maxOutputTokens),on,action(ui,image?'详情':'设置',()=>modelSettings(ui,m),'mg-link')];
     });
-    body.replaceChildren(node('div','mg-toolbar',tabs),rows.length?ui.table(['模型 ID','输入类型','上下文窗口','最大输出','启用','参数'],rows):
+    body.replaceChildren(node('div','mg-toolbar',tabs),rows.length?ui.table(['模型 ID','用途','输入类型','上下文窗口','最大输出','启用','参数'],rows):
       note(data.items.length?'暂无启用模型，切换到「全部」可查看。':'暂无已发现的模型，点击「重新发现模型」读取目录。'));
   }
   root.append(title('模型',refresh),body);draw();

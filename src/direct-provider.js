@@ -18,7 +18,7 @@ const { CLAUDE_COMPACTION_PROFILE } = require('./agy-client-compaction');
 const { AgyImageStore, registerImagePart } = require('./agy-image-references');
 const { agentEnvelope, generationProfile, cliUserAgent } = require('./agy-request-profile');
 const { assertGenerationCompatibility, requiresToolSignature, hasActiveThinking } = require('./antigravity-model-config');
-const { CAPTURED_IMAGE_MODEL, DEFAULT_IMAGE_MODEL, imageModelName, assertImageModel } = require('./image-model-config');
+const { CAPTURED_IMAGE_MODEL, DEFAULT_IMAGE_MODEL, IMAGE_ASPECT_RATIOS, imageModelName, assertImageModel } = require('./image-model-config');
 const { validateSearchParameters, searchRequest, parseSearchResponse } = require('./antigravity-server-search');
 const { sanitizeClientIdentity } = require('./client-identity');
 const { prepareStructuredOutput, prepareStructuredOutputAsync, finishResultAsync, finishResponse } = require('./agy-structured-output');
@@ -43,7 +43,6 @@ const GENERATE_PATH = '/v1internal:generateContent';
 const STREAM_PATH = '/v1internal:streamGenerateContent';
 const MODELS_PATH = '/v1internal:fetchAvailableModels';
 const IMAGE_MODEL = DEFAULT_IMAGE_MODEL;
-const IMAGE_ASPECT_RATIOS = new Set(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9']);
 const MODEL_DISCOVERY_TIMEOUT_MS = Number(process.env.ANTIGRAVITY_DIRECT_MODEL_DISCOVERY_TIMEOUT_MS || 8000);
 const DEFAULT_MAX_RETRIES = Math.max(0, Number(process.env.ANTIGRAVITY_DIRECT_MAX_RETRIES || 1));
 const DEFAULT_RETRY_BASE_MS = Math.max(100, Number(process.env.ANTIGRAVITY_DIRECT_RETRY_BASE_MS || 1500));
@@ -932,11 +931,11 @@ class DirectAntigravityProvider {
     return [DAILY_BASE_URL, DEFAULT_BASE_URL];
   }
 
-  async generateImage({ prompt, model: requestedModel, aspectRatio = '1:1', images = [] } = {}, { signal, onUpstreamAttempt, nativeToolContext } = {}) {
+  async generateImage({ prompt, model: requestedModel, aspectRatio = '1:1', images = [] } = {}, { signal, onUpstreamAttempt, nativeToolContext, singleAttempt = false } = {}) {
     const model = imageModelName(requestedModel);
     const instruction = String(prompt || '').trim();
     if (!instruction) throw new DirectProviderError('生图请求缺少 prompt。', { code: 'image_prompt_missing', status: 400 });
-    const ratio = IMAGE_ASPECT_RATIOS.has(String(aspectRatio || '')) ? String(aspectRatio) : '1:1';
+    const ratio = IMAGE_ASPECT_RATIOS.includes(aspectRatio) ? aspectRatio : '1:1';
     if (!Array.isArray(images) || images.length > 3) {
       throw new DirectProviderError('参考图最多 3 张。', { code: 'too_many_reference_images', status: 400 });
     }
@@ -990,12 +989,14 @@ class DirectAntigravityProvider {
         throw error;
       }
     };
-    for (let retry = 0; retry <= this.maxRetries; retry += 1) {
-      for (const base of this.baseUrls()) {
+    const maxRetries = singleAttempt ? 0 : this.maxRetries;
+    const bases = singleAttempt ? this.baseUrls().slice(0, 1) : this.baseUrls();
+    for (let retry = 0; retry <= maxRetries; retry += 1) {
+      for (const base of bases) {
         let response;
         try {
           response = await attempt(base);
-          if (response.status === 401) response = await attempt(base, true);
+          if (response.status === 401 && !singleAttempt) response = await attempt(base, true);
         } catch (error) {
           lastFailure = { error };
           continue;
@@ -1033,7 +1034,7 @@ class DirectAntigravityProvider {
             }
           } catch { /* Unstructured/transient 429 retains the existing retry policy. */ }
         }
-        if (hardQuota) {
+        if (hardQuota && !singleAttempt) {
           throw new DirectProviderError(detail ? `Antigravity 上游生图失败：${detail}` : 'Antigravity 上游生图失败。', {
             code: 'direct_image_upstream_error', status: 429, details: lastFailure.diagnostic, ...rateLimit
           });
@@ -1044,11 +1045,14 @@ class DirectAntigravityProvider {
           });
         }
       }
-      if (retry < this.maxRetries) await waitForRetry(retryAfterMs(lastFailure?.response, retry, this.retryBaseMs), signal);
+      if (retry < maxRetries) await waitForRetry(retryAfterMs(lastFailure?.response, retry, this.retryBaseMs), signal);
     }
     if (lastFailure?.error) throw lastFailure.error;
     throw new DirectProviderError(lastFailure?.detail ? `Antigravity 上游生图失败：${lastFailure.detail}` : 'Antigravity 上游生图失败。', {
       code: 'direct_image_upstream_error', status: lastFailure?.status || 502, details: lastFailure?.diagnostic || lastFailure?.detail,
+      ...(singleAttempt && lastFailure?.status === 429 ? {
+        retryAfterMs: Math.max(retryAfterMs(lastFailure.response, 0, 0), retryInfoMs(429, lastFailure.diagnostic)),
+      } : {}),
       ...lastFailure?.rateLimit
     });
   }

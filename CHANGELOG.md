@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.1-bailey.56 · Magpie 插件 0.4.0
+
+- 在 Magpie 生图目录发布获准的 AGY 图像模型，按模型开关、账号授权及固定出口派发生成请求。
+- Hydrogen 目录按可调度账号的共同能力声明视频输入，派发时检查视频 MIME。管理页显示模型用途和输入类型。
+- The embedded provider supports native Magpie image generation and declares video input from live account capabilities. Chat and image discovery remain separate.
+
 ## v1.7.1-bailey.55 · Magpie 插件 0.3.0
 
 - 插件管理页接入实际账号、固定出口、实时模型参数、分时用量和请求日志。日志区分首个可见文本与整次耗时，无有效采样的历史请求显示空值。
