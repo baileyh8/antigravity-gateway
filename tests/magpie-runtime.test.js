@@ -72,6 +72,19 @@ test("installed runtime isolates its store and authenticates management; importe
   });
   assert.equal(imported.status, 200);
   assert.equal(runtime.proxies.boundProxy("fixture").id, "fixture");
+  const noteRoute = "accounts/fixture/note";
+  const note = "2026-12-04 验证结果\n<示例>";
+  const saveNote = (note, previous) => request(noteRoute, { note, previous }, "PUT");
+  const readNote = async () => (await (await request("accounts")).json()).data.items.find(a => a.id === "fixture").note;
+  assert.equal(await readNote(), "");
+  assert.equal((await saveNote(note, "")).status, 200);
+  assert.equal(await readNote(), note);
+  assert.equal((await saveNote("其他内容", "")).status, 409);
+  assert.equal((await saveNote("字".repeat(501), note)).status, 400);
+  assert.equal(await readNote(), note);
+  assert.equal((await saveNote("", note)).status, 200);
+  assert.equal(await readNote(), "");
+  assert.equal(runtime.store.list()[0].enabled, false);
   const login = await loginMethods(async () => runtime)[1].authorize({
     id: "fixture",
   });

@@ -406,6 +406,10 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
     }
     if (req.method === 'GET' && route === `${PREFIX}/accounts`) {
       const items = accountList(deps);
+      if (deps.accountNotes) {
+        const { notes } = deps.accountNotes.read();
+        for (const item of items) item.note = Object.hasOwn(notes, item.id) ? notes[item.id] : '';
+      }
       sendJson(res, 200, { ok: true, data: { items, counts: accountCounts(items), generatedAt: new Date().toISOString() } });
       return;
     }
@@ -637,6 +641,16 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
       sendJson(res, 200, { ok: true, data: result });
       return;
     }
+    const noteMatch = route.match(/^\/_admin\/v1\/accounts\/([^/]+)\/note$/);
+    if (deps.accountNotes && noteMatch && req.method === 'PUT') {
+      const body = await readJson(req);
+      const id = decodeURIComponent(noteMatch[1]);
+      if (!deps.accountPool.status().some(account => account.id === id)) {
+        return fail(res, 404, 'account_not_found', '账号不存在或已被删除。');
+      }
+      const note = deps.accountNotes.set(id, body.note, body.previous);
+      return sendJson(res, 200, { ok: true, data: { note } });
+    }
     const accountProxyMatch = route.match(/^\/_admin\/v1\/accounts\/([^/]+)\/proxy$/);
     if (accountProxyMatch && req.method === 'PUT') {
       const accountId = decodeURIComponent(accountProxyMatch[1]);
@@ -664,7 +678,9 @@ async function handleAdminRequest({ req, res, route, requestUrl, deps }) {
       }
       if (!accountMatch[2] && req.method === 'DELETE') {
         const pool = poolFor(deps, accountId, queryProvider(requestUrl));
+        const previousNote = deps.accountNotes?.read().notes[accountId];
         const result = pool.removeAccount(accountId);
+        if (typeof previousNote === 'string') deps.accountNotes.set(accountId, '', previousNote);
         sendJson(res, 200, { ok: true, data: result });
         return;
       }

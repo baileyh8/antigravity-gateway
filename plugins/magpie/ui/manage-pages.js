@@ -159,7 +159,20 @@ function accountCard(ui,a,p,onDetail) {
     await ui.api('accounts/'+enc(a.id),{enabled:!a.enabled},'PATCH');
     if(ui.current())await ui.reload(name+(a.enabled?' 已暂停':' 已启用'));
   });
-  return node('article','mg-account',card,switcher);
+  const previous = a.note || '';
+  const edit = action(ui, previous || '添加备注', () => {
+    const editor = node('textarea', 'mg-note-editor');
+    editor.value = previous;
+    editor.maxLength = 500;
+    editor.rows = 4;
+    ui.panel('编辑账号备注', text(name), form(ui, '保存备注', () =>
+      finish(ui, ui.api('accounts/'+enc(a.id)+'/note', {note:editor.value, previous}, 'PUT'), '账号备注已保存'),
+      field('备注（最多 500 字）', editor)));
+    editor.focus();
+  }, 'mg-card-note');
+  edit.title = previous || '添加备注';
+  edit.setAttribute('aria-label', '编辑 '+name+' 的备注');
+  return node('article','mg-account',card,switcher,edit);
 }
 function importAccount(ui,proxies) {
   const picker=select(proxies.map(p=>[p.id,proxyName(p)]));

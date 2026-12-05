@@ -12,16 +12,18 @@ function semanticEnvelopeMode(raw = process.env.ANTIGRAVITY_SEMANTIC_INSTRUCTION
   if (!value || ['0', 'off', 'false', 'no', 'none'].includes(value)) return 'off';
   if (['1', 'true', 'on', 'neon'].includes(value)) return 'neon';
   if (['gemini4', 'gemini-4'].includes(value)) return 'gemini4';
-  if (['all', 'gemini'].includes(value)) return 'all';
+  if (value === 'gemini') return 'gemini';
+  if (['all', 'all-models', 'universal'].includes(value)) return 'all';
   return 'off';
 }
 
 function semanticEnvelopeMatches(model, raw = process.env.ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE) {
   const mode = semanticEnvelopeMode(raw);
-  const name = String(model || '');
+  const name = String(model || '').trim();
   if (mode === 'neon') return /^gemini-4-neon(?:-|$)/i.test(name);
   if (mode === 'gemini4') return /^gemini-4(?:[.-]|$)/i.test(name);
-  if (mode === 'all') return /^gemini-/i.test(name);
+  if (mode === 'gemini') return /^gemini-/i.test(name);
+  if (mode === 'all') return Boolean(name);
   return false;
 }
 
@@ -32,9 +34,10 @@ function envelopeClientInstructions(request, clientSystem, profile, model, sourc
   const semanticSource = semanticEnvelopeMatches(model)
     && ['responses', 'anthropic', 'chat'].includes(source?.protocol)
     && source.system === clientSystem;
-  const capturedSource = evidence?.some(item => profile?.evidence?.includes(item));
+  const capturedSource = /^gemini-/i.test(model || '')
+    && evidence?.some(item => profile?.evidence?.includes(item));
   if ((!semanticSource && !capturedSource)
-    || !/^gemini-/i.test(model || '') || typeof clientSystem !== 'string' || !clientSystem
+    || typeof clientSystem !== 'string' || !clientSystem
     || !Array.isArray(request.contents) || request.systemInstruction?.parts?.length !== 1) return false;
   const text = request.systemInstruction.parts[0].text;
   if (typeof text !== 'string' || text.split(clientSystem).length !== 2

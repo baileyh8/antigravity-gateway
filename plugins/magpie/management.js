@@ -5,6 +5,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { isIP } = require("node:net");
 const { handleAdminRequest, safeEqual } = require("../../src/admin-api");
+const { AccountNotes } = require("./account-notes");
 const { inputCapabilities } = require("./account-models");
 const { CAPTURED_IMAGE_MODEL } = require("../../src/image-model-config");
 const { grantedImage } = require("./image-route");
@@ -59,6 +60,7 @@ async function startManagement(runtime, { port = 19879 } = {}) {
     requestLog: runtime.log,
     diagnosticLog: runtime.diagnostics,
     accountLabels: runtime.labels,
+    accountNotes: new AccountNotes(runtime.configDir),
     modelSettings: runtime.modelSettings,
     proxyManager: runtime.proxies,
     listModels: (force) =>

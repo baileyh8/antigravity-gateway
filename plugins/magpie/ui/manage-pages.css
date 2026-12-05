@@ -22,3 +22,8 @@
  .mg-proxies td:nth-child(2)::before,.mg-proxies td:nth-child(3)::before,.mg-proxies td:nth-child(5)::before{font-size:10.5px;color:var(--muted);margin-right:5px}
  .mg-proxies td:nth-child(2)::before{content:"入口"}.mg-proxies td:nth-child(3)::before{content:"公网 IP"}.mg-proxies td:nth-child(5)::before{content:"绑定账号"}
 }
+
+.mg-account .mg-card{border-radius:9px 9px 0 0}
+.mg-card-note{display:block;width:100%;min-height:26px;padding:3px 11px;text-align:left;color:var(--muted);background:var(--card);border:1px solid var(--line);border-top:0;border-radius:0 0 9px 9px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:inherit;font-size:12px;cursor:pointer}
+.mg-card-note:hover,.mg-card-note:focus-visible{color:var(--text);text-decoration:underline}
+.mg-note-editor{box-sizing:border-box;width:100%;resize:vertical;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit}

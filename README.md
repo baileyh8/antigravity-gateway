@@ -8,7 +8,7 @@
 >
 > **With sincere thanks to LeeFeee and every upstream contributor.** This repository is an independently maintained fork of [LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway), developed around a separated proxy core and standalone management service. Original protocol work, project history, copyright attribution, and the [MIT license](LICENSE) are preserved.
 
-**当前版本 `1.7.1-bailey.57`** · 代理基座与独立后台（Proxy core + separate admin）
+**当前版本 `1.7.1-bailey.58`** · 代理基座与独立后台（Proxy core + separate admin）
 
 - **代理基座（根目录）**：承担协议转换、直连传输、账号凭据、API 密钥、出口代理、额度调度与请求日志。npm 安装包仅包含基座。
 - **独立管理后台（`manager/`）**：提供静态前端 `/admin/` 和独立 Node 管理 API，通过回环 `/_admin/v1` 访问基座，涵盖看板、账号卡片（完整邮箱、健康/TOS、套餐、启停、额度与重置时间、代理绑定、备注）、用量、日志、模型、密钥和设置（含代理管理）。账号筛选为平铺按钮。安装部署见 [manager/README.md](manager/README.md)。
@@ -52,7 +52,7 @@
 - 远程媒体使用上传文件 ID、内联数据或公网 URL。对话、辅助快模型和生图分别校验实际执行的模型权限。图片模型权限可单独授予。
 - 账号重新授权保留暂停状态、权重和固定出口。损坏的用量、密钥、模型设置及备注保留原件。用量文件降级前需要按照[恢复说明](#state-recovery)导出。
 
-Magpie 内嵌插件 0.4.1 提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。Hydrogen 可接收视频附件，AGY 生图从 Magpie 的图像模型目录调用。池入口负责调用，真实账号分别展示额度，账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
+Magpie 内嵌插件提供另一种安装方式：使用官方 Magpie 标准接口，无需宿主补丁并保留自动更新。Hydrogen 可接收视频附件，AGY 生图从 Magpie 的图像模型目录调用。池入口负责调用，真实账号分别展示额度，管理员可直接在账号卡片查看和编辑备注。账号、调度与日志由插件管理。安装及升级说明见[插件文档](plugins/magpie/README.md)。
 
 ### 简介与核心能力
 
@@ -410,7 +410,7 @@ node src/recover-store.js "$FILE" --restore
 | `ANTIGRAVITY_IMAGE_MODEL` | `gemini-3.1-flash-image` | 原生生图模型 |
 | `ANTIGRAVITY_TOOL_CONTRACT` | 新合同 | 设为 `legacy` 短期回退历史工具格式 |
 | `ANTIGRAVITY_TOOL_SEMANTICS` | `on` | 设为 `off` 关闭未抓包客户端工具语义推导，恢复严格透传 |
-| `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE` | `0` | 按协议角色做通用指令封装：`0`/`off` 关闭，`1`/`neon` 仅 Neon，`gemini4` 覆盖全部 Gemini 4，`all` 覆盖全部 Gemini |
+| `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE` | `0` | 按协议角色做通用指令封装：`0`/`off` 关闭，`1`/`neon` 仅 Neon，`gemini4` 覆盖全部 Gemini 4，`gemini` 覆盖全部 Gemini，`all` 覆盖全部模型（含 Claude） |
 | `ANTIGRAVITY_GATEWAY_TOOL_NARRATION` | 关闭 | 设为 `1` 在带工具请求的系统指令末尾追加按阶段汇报进度约定（不影响 Auto Mode 与结构化输出） |
 | `ANTIGRAVITY_TOOL_MAPPING_TRACE` | 空 | 设为 `on` 按请求记录 `profile=... mapped=N/M` |
 | `ANTIGRAVITY_TOOL_MAPPING_DEBUG` | 空 | 设为 `on` 输出逐工具映射明细 |
@@ -492,7 +492,7 @@ npm uninstall --global antigravity-gateway
 
 In this release, explicit multi-key authentication must initialize before the gateway listens. Direct streams preserve pre-acceptance HTTP errors, remote media uses scoped uploads, inline data or public URLs, and execution checks the final model after alias or auxiliary selection. Reauthorization retains account state and the fixed exit. See [state recovery](#state-recovery) before downgrading.
 
-The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Version 0.4.1 uses standard provider APIs without host patches and keeps official Magpie updates. The model catalog exposes supported video inputs and a dedicated AGY image generator. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
+The [embedded Magpie plugin](plugins/magpie/README.md) provides another installation mode. Account cards support editable notes. The plugin uses standard provider APIs without host patches and keeps official Magpie updates. The model catalog exposes supported video inputs and a dedicated AGY image generator. Native usage records the pool; individual grants retain their quota cards. See the installation, migration and acceptance guide.
 
 ### Overview & key capabilities
 
@@ -758,7 +758,7 @@ Avoid setting `ANTIGRAVITY_ACCESS_TOKEN`, `ANTIGRAVITY_REFRESH_TOKEN`, `ANTIGRAV
 | `ANTIGRAVITY_IMAGE_MODEL` | `gemini-3.1-flash-image` | Native Antigravity image model |
 | `ANTIGRAVITY_TOOL_CONTRACT` | new contract | Set `legacy` to temporarily restore legacy tool formatting |
 | `ANTIGRAVITY_TOOL_SEMANTICS` | `on` | Set `off` to disable semantic tool inference for uncaptured clients |
-| `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE` | `0` | Protocol-role semantic instruction envelope: `0`/`off`, `1`/`neon`, `gemini4` (all Gemini 4), or `all` (all Gemini) |
+| `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE` | `0` | Protocol-role semantic instruction envelope: `0`/`off`, `1`/`neon`, `gemini4` (all Gemini 4), `gemini` (all Gemini), or `all` (all models including Claude) |
 | `ANTIGRAVITY_GATEWAY_TOOL_NARRATION` | off | `1` appends phase-based progress guidance on direct tool requests (skips Auto Mode & structured output) |
 | `ANTIGRAVITY_TOOL_MAPPING_TRACE` | empty | `on` logs `profile=... mapped=N/M` per request |
 | `ANTIGRAVITY_TOOL_MAPPING_DEBUG` | empty | `on` adds per-tool mapping pairs to trace output |

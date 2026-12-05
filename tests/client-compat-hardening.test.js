@@ -17,7 +17,7 @@ const { closeSchemaWorkers } = require('../src/schema-contract');
 test.after(closeSchemaWorkers);
 
 // 1. Tiered semantic instruction envelope
-test('semantic instruction envelope supports off / neon / gemini4 / all scopes', (t) => {
+test('semantic instruction envelope supports off / neon / gemini4 / gemini / all scopes', (t) => {
   const old = process.env.ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE;
   t.after(() => {
     if (old === undefined) delete process.env.ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE;
@@ -28,6 +28,7 @@ test('semantic instruction envelope supports off / neon / gemini4 / all scopes',
   assert.equal(semanticEnvelopeMode('1'), 'neon');
   assert.equal(semanticEnvelopeMode('neon'), 'neon');
   assert.equal(semanticEnvelopeMode('gemini4'), 'gemini4');
+  assert.equal(semanticEnvelopeMode('gemini'), 'gemini');
   assert.equal(semanticEnvelopeMode('all'), 'all');
 
   process.env.ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE = 'gemini4';
@@ -42,13 +43,25 @@ test('semantic instruction envelope supports off / neon / gemini4 / all scopes',
   }
   assert.equal(semanticEnvelopeMatches('gemini-3.8-flash-high'), false);
   assert.equal(semanticEnvelopeMatches('claude-sonnet-4-6'), false);
+  assert.equal(semanticEnvelopeMatches('claude-opus-5-5-high'), false);
+
+  process.env.ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE = 'gemini';
+  assert.equal(semanticEnvelopeMatches('gemini-3.8-flash-high'), true);
+  assert.equal(semanticEnvelopeMatches('gemini-4-hydrogen-high'), true);
+  assert.equal(semanticEnvelopeMatches('claude-sonnet-4-6'), false);
+  assert.equal(semanticEnvelopeMatches('claude-opus-5-5-high'), false);
 
   process.env.ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE = 'all';
   assert.equal(semanticEnvelopeMatches('gemini-3.8-flash-high'), true);
   assert.equal(semanticEnvelopeMatches('gemini-4-hydrogen-high'), true);
-  assert.equal(semanticEnvelopeMatches('claude-sonnet-4-6'), false);
+  assert.equal(semanticEnvelopeMatches('claude-sonnet-4-6'), true);
+  assert.equal(semanticEnvelopeMatches('claude-opus-5-5-high'), true);
   const r = { systemInstruction: { parts: [{ text: 'Policy' }] }, contents: [] };
   assert.equal(envelopeClientInstructions(r, 'Policy', null, 'gemini-3.8-flash-high', { protocol: 'chat', system: 'Policy' }), true);
+  const opusReq = { systemInstruction: { parts: [{ text: 'Policy' }] }, contents: [{ role: 'user', parts: [{ text: 'hi' }] }] };
+  assert.equal(envelopeClientInstructions(opusReq, 'Policy', null, 'claude-opus-5-5-high', { protocol: 'responses', system: 'Policy' }), true);
+  assert.ok(opusReq.systemInstruction.parts[0].text.includes(PRECEDENCE));
+  assert.ok(opusReq.contents[0].parts[0].text.includes('Policy'));
 });
 
 // 2. Version-independent Claude Code & proxy-resilient DSH
