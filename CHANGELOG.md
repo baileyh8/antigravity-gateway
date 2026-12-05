@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.1-bailey.58 · Magpie 插件 0.4.3 · 2026-12-05
+
+- Magpie 插件账号卡片新增逐账号备注（最多 500 字），支持在卡片底部直接查看、编辑与清空，并对并发修改返回 409 冲突提示；数据保存在插件独立目录的 `account-notes.json`。
+- 扩展 `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE`：新增 `gemini`（全部 Gemini 模型），`all` 现覆盖包含 Claude 在内的全部模型，解决 Codex 长系统指令调用 `claude-opus-5-5-*` 时触发上游 429 的问题；未开启该开关时默认捕获路径保持不改动非 Gemini 模型。
+- Added editable per-account card notes (up to 500 chars with optimistic conflict detection) in the embedded Magpie plugin UI and API.
+- Extended `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE=all` to cover all models including Claude (keeping `gemini` for Gemini-only scope and default captured paths unchanged), resolving upstream 429 rejections when Codex calls `claude-opus-5-5-*`.
+
 ## v1.7.1-bailey.57 · Magpie 插件 0.4.1 · 2026-12-01
 
 - 多密钥启动、远程附件、账号出口和状态文件补齐失败保护。辅助快模型与生图按最终模型校验和记账。

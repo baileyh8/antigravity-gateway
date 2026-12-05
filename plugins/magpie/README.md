@@ -1,5 +1,9 @@
 # AGY for Magpie
 
+账号额度页支持在卡片底部查看、编辑或清空备注（最多 500 字）。已暂停账号也可编辑。备注保存在插件数据目录。
+
+Account cards support viewing, editing and clearing notes of up to 500 characters, including for paused accounts. Notes are stored in the plugin data directory.
+
 通过 `magpie-agy-embedded`，可以把 AGY 账号池直接装进 Magpie。供应商 ID 为 `agyembedded`。管理员可以为每个账号绑定固定代理出口、查看剩余额度和实际用量，也可以随时暂停账号参与调度。
 
 本项目基于 **[LeeFeee/antigravity-gateway](https://github.com/LeeFeee/antigravity-gateway)** 的分支方向发展。感谢 LeeFeee 的原始实现和持续维护；原作者的 MIT 版权与许可随包保留。
@@ -24,14 +28,14 @@ Magpie 社区已停止向新用户提供其先前的直连插件，原因是 Goo
 
 ## 安装
 
-插件 `magpie-agy-embedded 0.4.1` 使用 Magpie 的标准 Provider 接口。安装插件无需选号补丁或独立更新器，沿用宿主已有的更新设置。原生用量页的紧凑展示另见[可选宿主界面补丁](https://github.com/baileyh8/antigravity-gateway/blob/main/docs/magpie-native-quota/README.md)。
+插件 `magpie-agy-embedded 0.4.3` 使用 Magpie 的标准 Provider 接口。安装插件无需选号补丁或独立更新器，沿用宿主已有的更新设置。原生用量页的紧凑展示另见[可选宿主界面补丁](https://github.com/baileyh8/antigravity-gateway/blob/main/docs/magpie-native-quota/README.md)。
 
-- 在 Magpie 的插件管理中使用 npm 包名 `magpie-agy-embedded`。离线安装可下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.4.1.tgz`，核对同页 `SHA256SUMS`。
+- 在 Magpie 的插件管理中使用 npm 包名 `magpie-agy-embedded`。离线安装可下载 [Release](https://github.com/baileyh8/antigravity-gateway/releases/latest) 的 `magpie-agy-embedded-0.4.3.tgz`，核对同页 `SHA256SUMS`。
 - 安装 Bun 1.3+，本次验收使用 1.3.13；原生传输资源及生产依赖随插件分发。
 - 新账号 Google OAuth 授权需安装官方 `agy`，插件从其安装文件发现登录配置；也可用插件选项 `agyPath` 指定安装路径。生成请求由插件自身发送。
 
 ```sh
-tar -xzf magpie-agy-embedded-0.4.1.tgz
+tar -xzf magpie-agy-embedded-0.4.3.tgz
 magpie plugin add "$PWD/package"
 magpie plugin options "$PWD/package" '{"port":19879}'
 magpie web --gateway
@@ -73,7 +77,7 @@ Magpie 先验证调用方对池入口和模型的授权。客户端会话标识�
 
 ## 从 0.1.0 升级与回滚
 
-先备份插件数据目录和 Magpie 配置，保留原插件安装包。用 0.4.1 替换插件安装路径并重新加载，再用官方 Magpie 启动。已有真实账号引用自动变为额度身份，Google 凭据和出口无需迁移；需额外启用池入口并刷新模型。
+先备份插件数据目录和 Magpie 配置，保留原插件安装包。用 0.4.3 替换插件安装路径并重新加载，再用官方 Magpie 启动。已有真实账号引用自动变为额度身份，Google 凭据和出口无需迁移；需额外启用池入口并刷新模型。
 
 原来只授权单账号的调用方 Key 不会被静默改成全池权限，需要由管理员重新授权 **AGY 账号池**。老的账号点名请求会被拒绝。历史原生用量记录仍保留原账号，新调用记到池入口，插件账本继续记录实际账号。
 
@@ -98,7 +102,7 @@ The community `agy-cli` plugin sends requests through the official CLI’s ACP i
 
 Magpie’s community withdrew its earlier direct provider for new users after Google suspended accounts using that access method. This plugin also connects directly, so account suspension is a risk to consider before installation. [Community withdrawal notice](https://github.com/magpie-community/plugins/tree/main/packages/antigravity#readme)
 
-AGY 0.4.1 is an embedded Magpie provider: Google grants, fixed exits, discovery, quota-aware admission and generation run inside its Bun host. No separately deployed AGY gateway is required. It uses standard provider APIs, without a required host patch or a custom updater. Keep Magpie's normal automatic updates. Bun 1.3+ is required; native helpers and production dependencies ship with the plugin. New OAuth sign-ins discover login metadata from an installed official `agy` binary or the `agyPath` option.
+AGY 0.4.3 is an embedded Magpie provider: Google grants, fixed exits, discovery, quota-aware admission and generation run inside its Bun host. No separately deployed AGY gateway is required. It uses standard provider APIs, without a required host patch or a custom updater. Keep Magpie's normal automatic updates. Bun 1.3+ is required; native helpers and production dependencies ship with the plugin. New OAuth sign-ins discover login metadata from an installed official `agy` binary or the `agyPath` option.
 
 Hydrogen video inputs use a Chat `video_url` part or a Responses `input_file` containing the video data URL. Enable the granted image model in AGY’s model settings and refresh the provider. Select it in Magpie’s image generator or request its exact ID from `GET /v1/models?kind=image` and send a prompt to `POST /v1/images/generations`.
 

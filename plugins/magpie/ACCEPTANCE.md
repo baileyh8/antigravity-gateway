@@ -62,3 +62,11 @@ python3 plugins/magpie/tests/native_media.py /absolute/path/to/magpie
 在官方 Magpie 0.1.5231 与本机 0.1.5159 补丁宿主分别从候选 npm 包冷安装，完成池身份登录，重启后管理页可用。用候选包内的生产模块和合成上游验证了 43 次调度回环，覆盖固定出口、额度保护和签名工具回执。两组宿主组合各完成 12 次视频和生图回环。维护仓库的 Linux Node 20/24、管理后台和发行包 CI 均已通过。[修复 PR](https://github.com/baileyh8/antigravity-gateway/pull/67)
 
 Cold-install checks on both Magpie hosts used isolated data. Routing and media tests used synthetic upstreams. The preceding 0.4.0 section records the earlier live media results.
+
+## 0.4.3 发布前验收
+
+- 账号额度页卡片底部新增备注展示与编辑入口（最多 500 字、支持清空与并发修改冲突提示），已暂停账号同样可用；备注持久化在插件数据目录的 `account-notes.json`，在真实 Magpie 管理页 390px 与 1091px 视口完成保存、刷新回读与无溢出验收。
+- 扩展 `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE=all` 覆盖含 Claude 在内的全部模型（同时保留 `gemini` 仅限 Gemini 范围及默认捕获路径对非 Gemini 模型不改动的行为）。同账号同出口 A/B 对照确认 Codex 长系统指令在 `claude-opus-5-5-high` 上未封装返回 429、封装后返回 200，随后通过真实 Codex → 本机 Magpie → 东京 Magpie → AGY 插件 0.4.3 端到端实测返回 HTTP 200。
+- 全量核心测试、管理后台检查/测试/构建、Go 原生传输测试及插件冷装冒烟全部通过。
+
+Account card notes (viewing, editing, clearing, optimistic conflict checks) were verified on the live management UI at 390px and 1091px viewports. Setting `ANTIGRAVITY_SEMANTIC_INSTRUCTION_ENVELOPE=all` now covers non-Gemini models including Claude Opus 5.5, verified with controlled A/B probes and an end-to-end Codex → Magpie → AGY 0.4.3 request returning HTTP 200.
